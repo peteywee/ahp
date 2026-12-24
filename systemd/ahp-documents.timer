@@ -1,0 +1,7 @@
+[Unit]
+Description=Check AHP documents after the weekly evidence window
+[Timer]
+OnCalendar=Sun *-*-* 06:35:00 America/Chicago
+Persistent=true
+[Install]
+WantedBy=timers.target
