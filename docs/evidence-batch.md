@@ -4,7 +4,9 @@ Updated 2026-12-24 CT · Staging only · Property screening blocked
 
 ## Run
 
-On Debian 13 use the AHP owner account with curl, python3-gdal and the original ~/ahp/current release including legal PDFs. From a reviewed Git checkout, run `/usr/bin/python3 -IB bin/evidence-batch refresh` for a public-source pull or `/usr/bin/python3 -IB bin/evidence-batch verify` for offline replay. No database connection is opened. Each public request is limited to 18 seconds and 15 MB. No local addresses or coordinates are submitted. Source URLs use a fixed region or county.
+The installer and each refresh check three ordinance PDFs and the facility parcel candidate CSV before network access. Missing files are recovered only from the checksum-pinned local v0.6.0 ZIP in ~/projects/arlington-public-data-v0.2.0, ~/projects or ~/ahp. Existing changes stop recovery. Run `/usr/bin/python3 -IB bin/evidence-batch recover` for offline recovery alone. Verification never repairs files.
+
+On Debian 13 use the AHP owner account with curl, python3-gdal and the original ~/ahp/current release with its pinned MANIFEST.json. From a reviewed Git checkout, run `/usr/bin/python3 -IB bin/evidence-batch refresh` for a public-source pull or `/usr/bin/python3 -IB bin/evidence-batch verify` for offline replay. No database connection is opened. Each public request is limited to 18 seconds and 15 MB. No local addresses or coordinates are submitted. Source URLs use a fixed region or county.
 
 To install the optional weekly check from an exact reviewed commit, use the following from the repository root with the full commit ID in the shell variable rev.
 

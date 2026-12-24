@@ -260,16 +260,45 @@ def verify_inputs(info):
         need(not (d/k).is_symlink() and digest(d/k)==h,'Changed '+k)
     return d
 
+def local_inputs(repair):
+    """Recover only evidence dependencies omitted by the housing installer."""
+    auto=runpy.run_path(str(ROOT/'bin/auto'))
+    need(SOURCE==auto['SOURCE'],'Source directory mismatch')
+    manifest=SOURCE/'MANIFEST.json'
+    need(not manifest.is_symlink() and manifest.is_file(),'Missing or linked source manifest')
+    files=json.loads(audit['checked'](manifest,auto['PIN']))['files']
+    pins={r['path']:r['sha256'] for r in files}
+    names=['source_inputs/screening/legal/'+k for k in LEGAL]
+    names.append('out/screening/facility-parcel-candidates.csv')
+    missing={}
+    for name in names:
+        path=SOURCE/name
+        need(path.resolve()==SOURCE.resolve()/name and not path.is_symlink(),
+             'Unexpected evidence link: '+name)
+        if not os.path.lexists(path):
+            missing[name]=pins[name]
+        else:
+            need(path.is_file() and digest(path)==pins[name],
+                 'Existing evidence differs, left untouched: '+name)
+    if missing:
+        need(repair,'Missing evidence inputs: '+str(list(missing)))
+        auto['restore'](missing)
+    return len(missing)
+
 def main():
     os.umask(0o077)
     parser=argparse.ArgumentParser()
-    parser.add_argument('action',choices=['refresh','verify'])
+    parser.add_argument('action',choices=['refresh','verify','recover'])
     mode=parser.parse_args().action
     BASE.mkdir(mode=0o700,parents=True,exist_ok=True)
     st=BASE.stat()
     need(not BASE.is_symlink() and st.st_uid==os.getuid()!=0 and not st.st_mode&0o077,'Private owner required')
     with (BASE/'lock').open('a') as lock:
         fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        restored=local_inputs(mode!='verify')
+        if mode=='recover':
+            print('LOCAL EVIDENCE PASS | restored',restored)
+            return
         pointer=BASE/'latest.json'
         if mode=='verify':
             info=read(pointer)

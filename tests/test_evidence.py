@@ -43,7 +43,7 @@ class Evidence(unittest.TestCase):
             last.write_text('previous')
             def fail(*args):
                 raise ValueError('source unavailable')
-            with patch.dict(b['main'].__globals__,BASE=root,fetch=fail),patch('sys.argv',['batch','refresh']):
+            with patch.dict(b['main'].__globals__,BASE=root,fetch=fail,local_inputs=lambda repair:0),patch('sys.argv',['batch','refresh']):
                 with self.assertRaisesRegex(ValueError,'source unavailable'):
                     b['main']()
             self.assertEqual(last.read_text(),'previous')
@@ -52,3 +52,57 @@ class Evidence(unittest.TestCase):
     def test_unsafe_pointer(self):
         with self.assertRaises(ValueError):
             b['snapshot'](dict(snapshot='../outside',files={},urls={}))
+
+class EvidenceRecovery(unittest.TestCase):
+    def setUp(self):
+        import json, zipfile
+        tmp=tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.src=Path(tmp.name)/'current'
+        self.src.mkdir()
+        auto=runpy.run_path(str(b['ROOT']/'bin/auto'))
+        archive=self.src.parent/auto['ARCHIVE_NAME']
+        self.names=['source_inputs/screening/legal/'+k for k in b['LEGAL']]
+        self.names.append('out/screening/facility-parcel-candidates.csv')
+        entries=[]
+        with zipfile.ZipFile(archive,'w') as z:
+            for name in self.names+['out/unrelated.csv']:
+                z.writestr(auto['PREFIX']+name,name)
+                entries.append(dict(path=name,sha256=b['hashlib'].sha256(name.encode()).hexdigest()))
+        manifest=self.src/'MANIFEST.json'
+        manifest.write_text(json.dumps(dict(files=entries)))
+        auto.update(SOURCE=self.src,PIN=b['digest'](manifest),ARCHIVE_SHA=b['digest'](archive))
+        auto['restore'].__globals__.update(auto)
+        self.run_local=b['local_inputs']
+        for ctx in (patch.dict(self.run_local.__globals__,SOURCE=self.src),
+                    patch.object(runpy,'run_path',return_value=auto),
+                    patch.object(Path,'home',return_value=self.src.parent)):
+            ctx.start()
+            self.addCleanup(ctx.stop)
+        self.archive=archive
+
+    def test_only_missing_then_no_archive_needed(self):
+        self.assertEqual(self.run_local(True),4)
+        self.archive.unlink()
+        self.assertEqual(self.run_local(True),0)
+        self.assertFalse((self.src/'out/unrelated.csv').exists())
+
+    def test_verify_never_repairs(self):
+        with self.assertRaisesRegex(ValueError,'Missing evidence'):
+            self.run_local(False)
+        self.assertFalse((self.src/'source_inputs').exists())
+
+    def test_edited_last_file_stops_all_writes(self):
+        p=self.src/self.names[-1]
+        p.parent.mkdir(parents=True)
+        p.write_text('edited')
+        with self.assertRaisesRegex(ValueError,'left untouched'):
+            self.run_local(True)
+        self.assertEqual(p.read_text(),'edited')
+        self.assertFalse((self.src/'source_inputs').exists())
+
+    def test_link_rejected(self):
+        (self.src/'out').symlink_to(self.src.parent)
+        with self.assertRaisesRegex(ValueError,'Unexpected evidence link'):
+            self.run_local(True)
+        self.assertFalse((self.src/'source_inputs').exists())
