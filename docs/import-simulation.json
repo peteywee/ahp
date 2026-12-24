@@ -1,0 +1,41 @@
+{
+  "additional_lab_checks": [
+    "corrupt empty backup blocked",
+    "rollback after 220093 source rows",
+    "occupied target blocked",
+    "populated retry performed no inserts"
+  ],
+  "backup_restored": true,
+  "completed_utc": "2026-12-24T15:23:18.688696+00:00",
+  "counts": {
+    "ahp.facility": 427,
+    "ahp.facility_coverage": 0,
+    "ahp.facility_premises": 0,
+    "ahp.measurement": 0,
+    "ahp.opportunity": 0,
+    "ahp.parcel": 109599,
+    "ahp.policy_evidence": 0,
+    "ahp.property": 98601,
+    "ahp.property_parcel": 98603,
+    "ahp.rule_facility": 0,
+    "ahp.screening_result": 0,
+    "ahp.screening_rule": 0,
+    "ahp.screening_run": 0,
+    "ahp.source_disposition": 220093,
+    "ahp.source_row": 220093,
+    "ahp.source_snapshot": 4,
+    "ahp_store.community_link": 349,
+    "ahp_store.facility_point": 427,
+    "ahp_store.geometry_quarantine": 61,
+    "ahp_store.housing": 98601,
+    "ahp_store.review": 2516,
+    "ahp_store.revision": 1,
+    "ahp_store.source_ledger": 110006
+  },
+  "host_verification": "Pending on owner device",
+  "live_connection": false,
+  "platform": "Debian 13 amd64 standalone PostgreSQL 17.12 and PostGIS 3.5.2",
+  "runner_sha256": "057b20cadd6eedac4820aa176349c0ff2f81fa987206a00e5018cbddeeb249ca",
+  "status": "SIMULATION_PASS",
+  "tables_compared": 23
+}

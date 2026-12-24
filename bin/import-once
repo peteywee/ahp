@@ -1,0 +1,282 @@
+#!/usr/bin/python3
+"""One controlled AHP v0.6 import. No background scheduling or networking."""
+import argparse, contextlib, fcntl, hashlib, json, os, pwd, re, runpy, select
+import shutil, subprocess, sys, tempfile, time
+from pathlib import Path
+from types import SimpleNamespace
+
+ROOT=Path(__file__).resolve().parents[1]
+s=SimpleNamespace(**runpy.run_path(str(ROOT/'bin/storage')))
+r=SimpleNamespace(**runpy.run_path(str(ROOT/'bin/rehearse')))
+need=s.require
+LOAD=['ahp.'+x for x in ('source_snapshot','source_row','source_disposition','parcel',
+      'property','property_parcel','facility')]+['ahp_store.'+x for x in
+      ('source_ledger','housing','review','geometry_quarantine','community_link','facility_point')]
+REV='ahp_store.revision'
+TOTALS=s.read(ROOT/'docs/storage-drill.json')['rows']
+
+def mark(label):
+    print(label,flush=True)
+
+def path_sql(path):
+    return "'"+str(path).replace("'","''")+"'"
+
+def export(name,path):
+    return f'COPY (SELECT * FROM {name} ORDER BY 1,2) TO {path_sql(path)};'
+
+def record(path,value):
+    with tempfile.NamedTemporaryFile('w',dir=path.parent,delete=False) as f:
+        json.dump(value,f,indent=2,sort_keys=True)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(f.name,path)
+    fd=os.open(path.parent,os.O_DIRECTORY)
+    try: os.fsync(fd)
+    finally: os.close(fd)
+
+def tool_check():
+    storage=s.read(ROOT/'docs/storage-drill.json')
+    hashes={**s.read(ROOT/'docs/lab-test.json')['files'],
+            **s.read(ROOT/'docs/rehearsal.json')['importer'],
+            'bin/storage':storage['runner_sha256'],'sql/003_storage.sql':storage['storage_sha256'],
+            'sql/retain.sql':storage['retain_sha256']}
+    for name,h in hashes.items():
+        need(s.sha(ROOT/name)==h,'Reviewed file changed: '+name)
+    need(len(TOTALS)==23 and {k for k,v in TOTALS.items() if v}==set(LOAD+[REV]),'Table contract')
+
+def staging(src,w):
+    mark('Checking pinned release and running disposable import')
+    r.prepare(src.resolve(),w)
+    began=s.now()
+    report=r.load(w)
+    baseline=s.read(ROOT/'docs/rehearsal.json')
+    for k in ('by_source','community_links','ledger_gaps','inventory','negative_controls','source_rows','quarantined'):
+        need(report[k]==baseline[k],'Rehearsal mismatch: '+k)
+    db=w/'disposable'
+    s.retain(db,began)
+    arc=w/'proof'
+    arc.mkdir()
+    result=s.roundtrip(db,'postgres',arc,True)
+    checks=result['tables']
+    need({name:t[0] for name,t in checks.items()}==TOTALS,'Stage count mismatch')
+    for name in LOAD:
+        path=w/name
+        s.sql(db,'postgres',export(name,path))
+        need(s.sha(path)==checks[name][1],'Export differs: '+name)
+    s.sql(db,'postgres','COPY (SELECT community_row_id,parcel_row_id,original FROM ahp_store.community_link ORDER BY 1,2) TO '+path_sql(w/'link-input')+';')
+    # Damage only the private disposable backup, never a host backup.
+    with (arc/'cluster/PG_VERSION').open('ab') as f: f.write(b'\n')
+    try: s.restore(arc,result['manifest_sha256'],w/'reject')
+    except RuntimeError as err: need(str(err)=='Bad backup','Unexpected restore error')
+    else: raise RuntimeError('Corrupt backup accepted')
+    need(not (w/'reject').exists(),'Invalid restore target')
+    mark('Disposable restore, 23-table parity and corrupt-backup rejection PASS')
+    return checks
+
+@contextlib.contextmanager
+def session(data):
+    # Separate bounded commands in one connection. Closing stdin before COMMIT
+    # aborts the open transaction, including transactional identity restarts.
+    s.stopped(data)
+    p=subprocess.Popen([str(s.BIN/'postgres'),'--single','-j','-D',str(data),'-c','jit=off',
+        '-c','log_min_messages=notice','-c','timezone=UTC','ahp'],env=s.ENV,
+        stdin=subprocess.PIPE,stdout=subprocess.DEVNULL,stderr=subprocess.PIPE)
+    def step(text):
+        token=os.urandom(16).hex()
+        marker=('NOTICE:  '+token).encode()
+        batch='\n'.join(x for x in text.splitlines() if x.strip())
+        p.stdin.write((batch+"\nDO $$ BEGIN RAISE NOTICE '"+token+"'; END $$;\n\n").encode())
+        p.stdin.flush()
+        buf=b''
+        deadline=time.monotonic()+24
+        while marker not in buf:
+            left=deadline-time.monotonic()
+            need(left>0 and select.select([p.stderr],[],[],max(left,0))[0],'SQL checkpoint timed out')
+            chunk=os.read(p.stderr.fileno(),8192)
+            need(chunk,'Backend stopped unexpectedly')
+            buf=buf[-2048:]+chunk
+            error=re.search(rb'\b(ERROR|FATAL|PANIC):[^\n]*',buf)
+            if error: raise RuntimeError(error[0][:200].decode(errors='replace'))
+    try:
+        yield step
+    finally:
+        if not p.stdin.closed: p.stdin.close()
+        try: p.wait(timeout=22)
+        except subprocess.TimeoutExpired:
+            p.terminate()
+            p.wait(timeout=12)
+            raise
+        finally: p.stderr.close()
+    need(p.returncode==0,'Backend exit failed')
+
+def compare_files(step,expected,w):
+    for table,(_,digest) in expected.items():
+        check=w/'roundtrip'
+        step(export(table,check))
+        need(s.sha(check)==digest,'Uncommitted rows differ: '+table)
+        check.unlink()
+
+def transfer(data,w,expected):
+    with session(data) as step:
+        step('BEGIN; SET LOCAL search_path=ahp,public; SET LOCAL work_mem=\'96MB\';')
+        step("LOCK TABLE "+','.join(sorted(expected))+" IN ACCESS EXCLUSIVE MODE;")
+        step("DO $$ BEGIN IF "+' OR '.join('EXISTS(SELECT FROM '+t+')' for t in expected if t!=REV)+
+             " THEN RAISE EXCEPTION 'Occupied target'; END IF; END $$;")
+        for table in LOAD:
+            path=w/table
+            need(s.sha(path)==expected[table][1],'Changed transfer file: '+table)
+            if table=='ahp_store.community_link':
+                table+='(community_row_id,parcel_row_id,original)'
+                path=w/'link-input'
+            step(f'COPY {table} FROM {path_sql(path)};')
+            mark('Loaded '+table.split('(')[0])
+        step("""DO $$ DECLARE n bigint; BEGIN
+        SELECT max(source_row_id)+1 INTO n FROM ahp.source_row;
+        EXECUTE format('ALTER SEQUENCE ahp.source_row_source_row_id_seq RESTART WITH %s',n);
+        SELECT max(parcel_id)+1 INTO n FROM ahp.parcel;
+        EXECUTE format('ALTER SEQUENCE ahp.parcel_parcel_id_seq RESTART WITH %s',n);
+        IF EXISTS(SELECT FROM ahp.v_qa_unreconciled_rows)
+          OR EXISTS(SELECT FROM ahp.parcel WHERE ST_SRID(geom)<>2276 OR NOT ST_IsValid(geom,0))
+          OR EXISTS(SELECT FROM ahp.property WHERE footprint_complete OR jurisdiction_scope<>'IN_ARLINGTON')
+          OR EXISTS(SELECT FROM ahp.property_parcel WHERE confidence<>'CANDIDATE')
+          OR EXISTS(SELECT FROM ahp_store.review WHERE status<>'OPEN')
+        THEN RAISE EXCEPTION 'Precommit reconciliation failed'; END IF;
+        END $$;""")
+        compare_files(step,expected,w)
+        mark('All 23 table hashes matched before commit')
+        step('COMMIT;')
+    s.stopped(data)
+
+def cluster_id(data):
+    return re.search(r'Database system identifier:\s+(\d+)',s.run('pg_controldata',data))[1]
+
+def restored_backup(data,run,tag,full=False):
+    dest=run/tag
+    dest.mkdir()
+    mark('Backing up and restoring: '+tag)
+    proof=s.roundtrip(data,'ahp',dest,full)
+    need(proof==s.read(dest/'verified.json') and
+         proof['manifest_sha256']==s.sha(dest/'files.json'),'Invalid backup proof')
+    return proof
+
+def offline(data,w,run,checks,plan_path):
+    s.stopped(data)
+    ident=cluster_id(data)
+    if checks is not None:
+        if len(s.tables(data,'ahp'))==16:
+            restored_backup(data,run,'foundation')
+            s.migrate(data,'ahp')
+        ready=restored_backup(data,run,'empty')
+        empty=ready['tables']
+        need(set(empty)==set(TOTALS) and all(v[0]==int(k==REV) for k,v in empty.items()),
+             'Refusing import into nonempty target')
+        checks[REV]=empty[REV]
+        need({k:v[0] for k,v in checks.items()}==TOTALS,'Unexpected import plan')
+        record(plan_path,dict(cluster=ident,manifest=r.PIN,expected=checks,
+                              verified_empty_backup=str(run/'empty'),started_utc=s.now()))
+        transfer(data,w,checks)
+        mark('Committed. Checking persisted tables and restoring populated backup.')
+    else:
+        plan=s.read(plan_path)
+        need(plan['cluster']==ident and plan['manifest']==r.PIN,'Unrecognized previous import')
+        checks=plan['expected']
+        need({k:v[0] for k,v in checks.items()}==TOTALS,'Invalid prior plan')
+        mark('Existing import detected. Verifying only, no inserts.')
+    need(s.summary(data,'ahp',True)==checks,'Postcommit comparison failed')
+    populated=restored_backup(data,run,'populated',True)
+    need(populated['tables']==checks,'Populated restore differs')
+    return checks
+
+def online():
+    response=s.run('psql','-X','-w','-U',pwd.getpwuid(os.getuid()).pw_name,
+       '-h',s.BASE/'socket','-p','55432','-d','ahp','-At','-v','ON_ERROR_STOP=1',
+       '-c',"""SELECT current_setting('data_directory'),current_setting('listen_addresses'),
+       current_database(),postgis_lib_version(),(SELECT count(*) FROM ahp.source_row),
+       (SELECT count(*) FROM ahp.v_qa_unreconciled_rows),(SELECT count(*) FROM ahp.property),
+       (SELECT count(*) FROM ahp.screening_result),
+       (SELECT count(*) FROM pg_tables WHERE schemaname='ahp_store')""").strip().split('|')
+    need(len(response)==9 and response[:3]==[str(s.LIVE),'','ahp'] and response[3].startswith('3.'),
+         'Unexpected host database')
+    return list(map(int,response[4:]))
+
+def start():
+    if not (s.LIVE/'postmaster.pid').exists():
+        s.stopped(s.LIVE)
+        s.run('pg_ctl','-D',s.LIVE,'-w','-t','12','-l',s.BASE/'postgres.log','start')
+    return online()
+
+def lock(path):
+    f=path.open('a')
+    fcntl.flock(f,fcntl.LOCK_EX|fcntl.LOCK_NB)
+    return f
+
+def host(run,w):
+    need(not s.LIVE.is_symlink() and (s.LIVE/'PG_VERSION').read_text().strip()=='17','Unknown cluster')
+    need(s.read(s.LIVE/'ahp-receipt.json')['files']==s.read(ROOT/'docs/lab-test.json')['files'],
+         'Host was not built with the reviewed schema')
+    plan=s.BACKUPS/'first-import.json'
+    before=start()
+    if before[0]:
+        need(before==[220093,0,98601,0,7] and plan.is_file(),'Unknown or partial import, no changes')
+        checks=None
+    else:
+        need(before in ([0,0,0,0,0],[0,0,0,0,7]),'Unexpected live state')
+        checks=staging(Path.home()/'ahp/current',w)
+    need(online()==before,'Live target changed during rehearsal')
+    mark('Starting maintenance window. Close any remaining client sessions.')
+    s.run('pg_ctl','-D',s.LIVE,'-w','-t','12','stop','-m','smart')
+    try:
+        verified=offline(s.LIVE,w,run,checks,plan)
+    finally:
+        final=start()
+    need(final==[220093,0,98601,0,7],'Live postflight mismatch')
+    return dict(status='PASS',completed_utc=s.now(),mode='import' if checks else 'verify-only',
+                source_rows=final[0],ledger_gaps=final[1],housing=final[2],screening_results=final[3],
+                tables_compared=len(verified),backup_restored=True,server='ONLINE')
+
+def simulation(run,w):
+    data=w/'target'
+    s.run('initdb','-D',data,'--auth-local=peer','--auth-host=reject','--locale=C.UTF-8','-E','UTF8')
+    s.run('postgres','--single','-j','-D',data,'postgres',body='CREATE DATABASE ahp;\n\n')
+    s.sql(data,'ahp','BEGIN; CREATE EXTENSION postgis;\n'+
+          '\n'.join((ROOT/'sql'/f).read_text() for f in ['001_schema.sql','002_qa_fixes.sql'])+'\nCOMMIT;')
+    checks=staging(Path.home()/'ahp/current',w)
+    plan=w/'test-plan.json'
+    evidence=w/'simulation'
+    evidence.mkdir()
+    verified=offline(data,w,evidence,checks,plan)
+    need(s.read(plan)['expected']==verified,'Missing verification plan')
+    return dict(status='SIMULATION_PASS',completed_utc=s.now(),tables_compared=len(verified),
+                counts={k:v[0] for k,v in verified.items()},backup_restored=True,
+                live_connection=False,runner_sha256=s.sha(Path(__file__)))
+
+def main():
+    os.umask(0o077)
+    parser=argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('action',choices=['simulate','apply'])
+    mode=parser.parse_args().action
+    need(os.getuid()!=0,'Run as ordinary owner')
+    tool_check()
+    s.BACKUPS.mkdir(mode=0o700,parents=True,exist_ok=True)
+    folders=[s.BACKUPS]
+    if mode=='apply':
+        need(s.BIN==Path('/usr/lib/postgresql/17/bin').resolve(),'Unexpected database binaries')
+        folders.append(s.BASE)
+    for folder in folders:
+        need(not folder.is_symlink() and folder.stat().st_uid==os.getuid() and
+             not folder.stat().st_mode & 0o077,'Unsafe private directory')
+    with contextlib.ExitStack() as locks:
+        for folder in folders: locks.enter_context(lock(folder/'lock'))
+        need(shutil.disk_usage(s.BACKUPS).free>6*1024**3,'Require 6 GiB free for local copies')
+        run=Path(tempfile.mkdtemp(prefix=mode+'-'+s.now()[:10]+'-',dir=s.BACKUPS))
+        mark('PRIVATE EVIDENCE '+str(run))
+        try:
+            with tempfile.TemporaryDirectory(dir=run) as tmp:
+                result=(host if mode=='apply' else simulation)(run,Path(tmp))
+            record(run/'result.json',result)
+            print(json.dumps(result,indent=2))
+        except BaseException as e:
+            record(run/'result.json',dict(status='BLOCKED',error=str(e)[:250],checked_utc=s.now()))
+            raise
+
+if __name__=='__main__': main()

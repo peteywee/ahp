@@ -1,6 +1,6 @@
 # Arlington Housing Project
 
-Updated 2026-12-23 CT · Database foundation · Disposable import tested
+Updated 2026-12-24 CT · Local database and controlled first import
 
 AHP keeps source evidence, parcel geometry, housing inventory and modeled screening separate. Individual eligibility is always NOT_ASSESSED. The sample threshold in the tests is synthetic. No local ordinance has been encoded as an active rule.
 
@@ -39,3 +39,8 @@ Keep original data, maps, archives, local receipts and personal information outs
 [Automate the offline rehearsal](docs/automation.md) to validate the local release at Linux startup and hourly.
 
 [Permanent storage and recovery](docs/storage.md) adds a pre-import restore drill and an empty-host upgrade. No existing records are loaded into the host.
+
+
+## First import
+
+[One-time guarded import](docs/first-import.md) is an explicit maintenance command. It handles either the initial 16-table host or the upgraded empty 23-table host. It includes the pre-import checks. The hourly timer remains a disposable rehearsal only. After a permanent load, do not run the empty-host upgrade again.
