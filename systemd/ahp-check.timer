@@ -1,0 +1,10 @@
+[Unit]
+Description=Check AHP at Linux user startup and hourly
+
+[Timer]
+OnStartupSec=2min
+OnUnitInactiveSec=1h
+AccuracySec=1min
+
+[Install]
+WantedBy=timers.target
