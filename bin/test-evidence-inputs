@@ -83,4 +83,44 @@ class Inputs(unittest.TestCase):
     def test_manifest(self):
         (self.src/'MANIFEST.json').write_bytes(b'{}')
         with self.assertRaisesRegex(ValueError,'Source changed'):check(True)
+    def test_source_root(self):
+        self.link_root(self.src)
+    def test_parent_root(self):
+        self.link_root(self.src.parent)
+    def link_root(self,folder):
+        other=folder.with_name('alternate')
+        folder.rename(other)
+        folder.symlink_to(other)
+        p=self.src/self.page
+        p.unlink()
+        for repair in (False,True):
+            with self.assertRaisesRegex(ValueError,'Linked source root'):check(repair)
+        with self.assertRaisesRegex(RuntimeError,'source root'):self.auto['inspect_inputs']()
+        with self.assertRaisesRegex(RuntimeError,'source root'):
+            self.auto['restore']({self.page:sha(self.data[self.page])})
+        self.assertFalse(p.exists())
+    def test_all_missing(self):
+        for k in self.data:(self.src/k).unlink()
+        self.assertEqual(check(True),len(self.data))
+        self.assertEqual(check(False),0)
+    def test_nested_link_before_mkdir(self):
+        folder=self.src/'source_inputs'
+        folder.rename(self.src/'other')
+        folder.symlink_to('other')
+        with self.assertRaisesRegex(RuntimeError,'Linked restore path'):
+            self.auto['restore']({self.page:'bad'})
+    def test_restore_interrupted(self):
+        for k in (self.page,self.index):(self.src/k).unlink()
+        import os,errno
+        link=os.link
+        def fail_second(src,dst):
+            if (self.src/self.index).exists() or (self.src/self.page).exists():raise OSError(errno.ENOSPC,'disk full')
+            link(src,dst)
+        with patch('os.link',side_effect=fail_second),self.assertRaises(OSError):check(True)
+        self.assertEqual(check(True),1)
+        self.assertEqual(check(False),0)
+    def test_nonrelative_names(self):
+        for name in ('../escaped','/absolute','a/../b',''):
+            with self.assertRaisesRegex(RuntimeError,'Unsafe restore name'):
+                self.auto['restore']({name:'bad'})
 unittest.main()

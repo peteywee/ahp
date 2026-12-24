@@ -264,6 +264,7 @@ def local_inputs(repair):
     """Check evidence and boundary-review dependencies before staging or activation."""
     auto=runpy.run_path(str(ROOT/'bin/auto'))
     need(SOURCE==auto['SOURCE'],'Source directory mismatch')
+    need(not SOURCE.is_symlink() and not SOURCE.parent.is_symlink(),'Linked source root')
     manifest=SOURCE/'MANIFEST.json'
     need(not manifest.is_symlink() and manifest.is_file(),'Missing or linked source manifest')
     files=json.loads(audit['checked'](manifest,auto['PIN']))['files']
