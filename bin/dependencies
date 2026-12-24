@@ -1,0 +1,18 @@
+#!/bin/bash
+# Debian 13 Linux container. Reviewed 2026-12-23.
+set -euo pipefail
+source /etc/os-release
+[[ "$ID" = debian && "$VERSION_ID" = 13 ]] || { echo 'Expected Debian 13'; exit 1; }
+packages=(postgresql-17 postgresql-client-17 postgresql-17-postgis-3 postgresql-17-postgis-3-scripts)
+missing=()
+for pkg in "${packages[@]}"; do
+  if [[ $(dpkg-query -W -f='${Status}' "$pkg" 2>/dev/null || true) != 'install ok installed' ]]; then
+    missing+=("$pkg")
+  fi
+done
+if (( ${#missing[@]} )); then
+  sudo apt-get update
+  sudo apt-get install --no-install-recommends --no-remove "${missing[@]}"
+fi
+/usr/lib/postgresql/17/bin/postgres -V
+test -f /usr/share/postgresql/17/extension/postgis.control

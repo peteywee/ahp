@@ -1,0 +1,29 @@
+{
+  "version": "0.6.0",
+  "last_updated": "2026-12-23",
+  "scope_decision": "Arlington only; other municipalities are outside the housing project",
+  "municipality": "Arlington",
+  "state": "Texas",
+  "boundary_file": "data/arlington-boundary.geojson",
+  "outside_display": "Continuous street map and street names for context; facility circles and markers are clipped to Arlington; outside areas are not assessed",
+  "outside_housing_rows": "EXCLUDE",
+  "outside_screening_result": null,
+  "boundary_ambiguous_housing_rows": "REVIEW_REQUIRED",
+  "facility_source_retention": "Preserve all original facility records; nearby external facility buffers may intersect the Arlington project area",
+  "housing_row_rules": {
+    "house": "One individually identifiable residential property",
+    "apartment_complex": "One community; individual apartment numbers omitted from the main inventory",
+    "townhome": "One individually addressed townhome",
+    "mobile_home_or_lot": "One individually addressed home or lot; retain lot identifier and park name when available"
+  },
+  "residential_inventory_status": "SOURCE_INVENTORY_BUILT_WITH_REVIEW_QUEUE",
+  "housing_csv_export_status": "IMPLEMENTED",
+  "physical_dwelling_completeness": "NOT_ESTABLISHED",
+  "townhome_subtype_coverage": "NOT_ESTABLISHED",
+  "individual_mobile_home_and_lot_coverage": "NOT_ESTABLISHED",
+  "legal_eligibility_status": "NOT_ASSESSED",
+  "screening_pilot_status": "EXPLORATORY_DISTANCE_DEMONSTRATION",
+  "facility_premises_status": "NOT_VERIFIED",
+  "official_prohibited_area_map_status": "NOT_ACQUIRED",
+  "citywide_eligibility_screening_status": "BLOCKED_INCOMPLETE_COVERAGE_AND_PREMISES"
+}

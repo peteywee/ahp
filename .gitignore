@@ -1,0 +1,16 @@
+.env*
+*.log
+*.zip
+*.dump
+*.backup
+*.csv
+*.geojson
+*.gpkg
+__pycache__/
+/data/
+/out/
+/private/
+/source_inputs/
+/current/
+/check-*/
+/pg17/

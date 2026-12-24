@@ -1,0 +1,81 @@
+{
+  "project": "Arlington Housing Project",
+  "decision": "PASS",
+  "scope": "v0.5 archive preservation and v0.6 scope continuity only",
+  "review_date_local": "2026-12-23",
+  "timezone": "America/Chicago",
+  "local_check_utc": "2026-12-24T02:37:43.924138+00:00",
+  "original_result": "REVIEW",
+  "basis": "Owner supplied local reconciliation output and full unified scope diff. Independently verified the saved v0.6 release. Original Linux receipt unchanged.",
+  "v05": {
+    "total": 319,
+    "identical": 313,
+    "recovered": 6,
+    "unaccounted": 0
+  },
+  "v06": {
+    "release_sha256": "0da1539cb119997aee0c07d7de9eae8b29cc1d56f1602f7c4cdf6856f9b5c2d5",
+    "manifest_entries_verified": 370,
+    "inventory_rows_in_scope_not_screened": 98601
+  },
+  "local_tests": {
+    "main": 60,
+    "gis": 4,
+    "skips": 0,
+    "errors": 0,
+    "failures": 0
+  },
+  "files": [
+    {
+      "path": "README.md",
+      "v06_sha256": "27b9d6ccdd0245334b9aa7b30b9e3ded1b7f104f621b4dca89efb0a036e70ed7",
+      "decision": "Keep v0.6 active and retain v0.5 as history",
+      "reason": "Version-specific instructions"
+    },
+    {
+      "path": "data/project-scope.json",
+      "v06_sha256": "68dab59ce651ebffa130a5391ce064884b481d0e1db75552ed71340941e123eb",
+      "decision": "Keep v0.6 active and retain v0.5 as history",
+      "reason": "No existing rule removed or changed"
+    },
+    {
+      "path": "out/runtime.json",
+      "v06_sha256": "dde4c0e6863cc440ef8fed38272811baf43c09a5a4de09bde8121d9fd61dbe2a",
+      "decision": "Keep v0.6 active and retain v0.5 as history",
+      "reason": "Historical runtime"
+    },
+    {
+      "path": "out/test-result.json",
+      "v06_sha256": "e203644a7beb95b7cfcecfad02ebfa8bb71cc77ab44f8e5e6e90af28a46322b0",
+      "decision": "Keep v0.6 active and retain v0.5 as history",
+      "reason": "Historical test summary"
+    },
+    {
+      "path": "out/test-results.txt",
+      "v06_sha256": "d4f9830cbbe00b4ace7f37fe9b9b5b3f685302d0fbe17b49b0ee2666faad0394",
+      "decision": "Keep v0.6 active and retain v0.5 as history",
+      "reason": "Historical test log"
+    },
+    {
+      "path": "MANIFEST.json",
+      "v06_sha256": "9391c1385ffca8238bf7cdef2c2449683f8a10c5156b2b480d754106d95fb7b2",
+      "decision": "Keep v0.6 active and retain v0.5 as history",
+      "reason": "Release-specific checksums"
+    }
+  ],
+  "scope_diff": {
+    "version": [
+      "0.5.0",
+      "0.6.0"
+    ],
+    "removed": [],
+    "other_existing_keys_changed": [],
+    "added": {
+      "screening_pilot_status": "EXPLORATORY_DISTANCE_DEMONSTRATION",
+      "facility_premises_status": "NOT_VERIFIED",
+      "official_prohibited_area_map_status": "NOT_ACQUIRED",
+      "citywide_eligibility_screening_status": "BLOCKED_INCOMPLETE_COVERAGE_AND_PREMISES"
+    }
+  },
+  "limitations": "Preservation verified for the 319 archived files. No claim of housing completeness or legal eligibility. No database changes."
+}
