@@ -27,7 +27,35 @@ def mutation(spec):
         need(rc==1 and 'FAIL: '+test+' ' in log and 'ERROR:' not in log and 'Ran 13 tests' in log,
              'Missed or inconclusive mutation '+test+'\n'+log[-700:])
         return test
+def mutation_detected(rc,log):
+    return rc==1 and ' '.join(log.split())=='ERROR: FAIL unknown uncertainty flags all four results'
+
+def diagnostic_checks():
+    # Exercise the real setup wrapper with synthetic PostgreSQL stderr.
+    from unittest.mock import patch
+    expected='FAIL  unknown uncertainty flags all four results'
+    noise='NOTICE:  PASS  previous assertion\n'*150
+    with tempfile.TemporaryDirectory() as tmp:
+        (Path(tmp)/'postgres').touch()
+        for diagnostic,want in [
+            ('ERROR:  '+expected,True),
+            ('ERROR:  unrelated failure\nERROR:  '+expected,False),
+            ('FATAL:  '+expected,False),
+            ('ERROR:  '+expected+' extra',False),
+            ('CONTEXT:  '+expected,False)]:
+            fake=subprocess.CompletedProcess([],0,'',noise+diagnostic+'\n')
+            with tempfile.TemporaryDirectory(dir=tmp) as home,patch.dict(os.environ,HOME=home,AHP_PGBIN=tmp),patch.object(sys,'argv',['setup','test']),patch.object(subprocess,'run',return_value=fake):
+                try:
+                    runpy.run_path(str(ROOT/'bin/setup'))
+                except SystemExit as error:
+                    need(mutation_detected(1,str(error.code))==want,'Incorrect diagnostic: '+diagnostic)
+                else:
+                    raise RuntimeError('Setup accepted simulated failure')
+        need(not mutation_detected(0,'ERROR:  '+expected),'Accepted successful mutant')
+    print('PASS 6/6 SQL diagnostic controls',flush=True)
+
 def offline():
+    diagnostic_checks()
     for name in ('test-evidence-inputs','test-resilience'):
         with tempfile.TemporaryDirectory() as tmp:
             rc,log=run(ROOT,name,Path(tmp))
@@ -62,8 +90,8 @@ def database():
         need(src.count(old)==1,'SQL mutation target changed')
         f.write_text(src.replace(old,'FALSE OR'))
         rc,log=run(p,'setup',home,['test'])
-        need(rc!=0 and 'FAIL  unknown uncertainty flags all four results' in log,
-             'SQL mutation missed or unexpected failure '+log[:500])
+        need(mutation_detected(rc,log),
+             f'SQL mutation inconclusive rc={rc}: '+log[-900:])
         print('DETECTED missing screening uncertainty guard')
 def physical():
     with tempfile.TemporaryDirectory(dir='/tmp') as tmp:
