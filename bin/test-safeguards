@@ -93,19 +93,39 @@ def database():
         need(mutation_detected(rc,log),
              f'SQL mutation inconclusive rc={rc}: '+log[-900:])
         print('DETECTED missing screening uncertainty guard')
-def integration():
-    import fcntl
+def repository_tests(imports):
     with tempfile.TemporaryDirectory() as tmp:
-        home=Path(tmp)
         env=dict(HOME=tmp,PATH='/usr/bin:/bin',TMPDIR=tmp,PROJ_NETWORK='OFF')
         code="""import sys, unittest
-suite=unittest.defaultTestLoader.discover(sys.argv[1])
-result=unittest.TextTestRunner().run(suite)
-if not result.wasSuccessful() or result.skipped or result.testsRun<56:
+from pathlib import Path
+def flatten(suite):
+    for item in suite:
+        if isinstance(item,unittest.TestSuite):
+            yield from flatten(item)
+        else:
+            yield item
+root=Path(sys.argv[1])
+tests=list(flatten(unittest.defaultTestLoader.discover(str(root/'tests'))))
+expected=set((root/'docs/test-inventory.txt').read_text().splitlines())
+ids=[case.id() for case in tests]
+if len(expected)!=68 or len(set(ids))!=len(ids) or set(ids)!=expected:
+    sys.exit('Test inventory mismatch: '+str(sorted(expected.symmetric_difference(ids))))
+imports=sys.argv[2]=='imports'
+selected=[case for case in tests if case.id().startswith('test_import_once.')==imports]
+result=unittest.TextTestRunner().run(unittest.TestSuite(selected))
+if not result.wasSuccessful() or result.skipped or result.testsRun!=(3 if imports else 65):
     sys.exit('Incomplete repository tests')
-print('PASS repository discovery',result.testsRun,'tests, zero skipped')
+print('PASS',sys.argv[2],result.testsRun,'tests, zero skipped')
 """
-        subprocess.run([PY,'-IB','-c',code,str(ROOT/'tests')],env=env,cwd=tmp,timeout=12,check=True)
+        label='imports' if imports else 'repository'
+        result=subprocess.run([PY,'-IB','-c',code,str(ROOT),label],env=env,cwd=tmp,timeout=22)
+        if result.returncode:sys.exit(result.returncode)
+
+def integration():
+    import fcntl
+    repository_tests(False)
+    with tempfile.TemporaryDirectory() as tmp:
+        home=Path(tmp)
         base=home/'.local/state/ahp-evidence'
         for folder in (base,base/'documents',base/'tracking'):
             folder.mkdir(parents=True,mode=0o700,exist_ok=True)
@@ -152,4 +172,4 @@ def physical():
         need(not (home/'rejected').exists(),'Unexpected restore target')
         print('PASS disposable PG17 physical restore and corruption rejection')
 if __name__=='__main__':
-    {'integration':integration,'screening':screening,'offline':offline,'database':database,'physical':physical}[sys.argv[1]]()
+    {'imports':lambda:repository_tests(True),'integration':integration,'screening':screening,'offline':offline,'database':database,'physical':physical}[sys.argv[1]]()

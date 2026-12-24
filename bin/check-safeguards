@@ -9,7 +9,7 @@ trap 'rm -rf -- "$tmp"' EXIT
 timeout 20s git archive "$rev" bin docs sql tests | tar -x -C "$tmp"
 printf 'CHECKING %s\n' "$rev"
 status=0
-for lane in integration offline tracker database physical screening; do
+for lane in integration imports offline tracker database physical screening; do
     echo "=== $lane ==="
     if [[ $lane == tracker ]]; then
         timeout 25s /usr/bin/python3 -IB "$tmp/bin/test-tracker" "$rev" || status=1
