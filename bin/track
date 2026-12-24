@@ -1,0 +1,248 @@
+#!/usr/bin/python3
+"""Offline AHP records audit and correspondence register. 2026-12-24."""
+import argparse, concurrent.futures, datetime as dt, email.policy, email.parser, fcntl
+import hashlib, json, os, re, runpy, sqlite3, tempfile, time, zipfile
+from pathlib import Path
+from email.message import EmailMessage
+
+ROOT=Path(__file__).resolve().parents[1]
+a=runpy.run_path(str(ROOT/'bin/request-batch'))
+m,base,out,need,read,sha=[a[k] for k in ('m','base','out','need','read','sha')]
+HOME=base/'tracking'
+OLD='Please provide an estimate and await written approval before incurring any charges.'
+LIMIT=('My spending limit is $0.00. I authorize no fees, deposits, paid searches, copies, '
+       'postage or billable staff time. Please provide only existing electronic records or links '
+       'available at no charge. If any cost would apply, stop before incurring it and notify me '
+       'without charge. Do not proceed with paid work.')
+FEE=re.compile(r'\$|\b(?:fees?|charges?|costs?|payments?|deposits?|estimates?|invoice|billable|pay|balance due|cents?|usd)\b',re.I)
+TOKEN=re.compile(r'\bAHP-[A-F0-9]{16}\b')
+# Recipient channels checked 2026-12-24. Forms and uncertain routes have no automatic addressee.
+CHANNELS={
+ 'ARLINGTON ISD':('FORM','piarequest@arlingtonisd.org'),
+ 'MANSFIELD ISD':('FORM',''),
+ 'KENNEDALE ISD':('FORM','publicinformationrequest@kisdtx.net'),
+ 'HURST-EULESS-BEDFORD ISD':('FORM','deannehullender@hebisd.edu'),
+ 'UPLIFT EDUCATION':('EMAIL','aberk@uplifteducation.org'),
+ 'TRINITY BASIN PREPARATORY':('EMAIL','vgaro@trinitybasin.net'),
+ 'INTERNATIONAL LEADERSHIP OF TEXAS (ILTEXAS)':('EMAIL','recordrequests@iltexas.org'),
+ 'ARLINGTON CLASSICS ACADEMY':('EMAIL','csims@acaedu.net'),
+ 'TEXAS LEADERSHIP PUBLIC SCHOOLS':('EMAIL','Curtis.Milbourn@TexasLeadership.net'),
+ 'MANARA ACADEMY':('CHECK',''),
+ 'JEAN MASSIEU ACADEMY':('EMAIL','schoolinfo@jmaisd.org'),
+ 'NEWMAN INTERNATIONAL ACADEMY OF ARLINGTON':('CHECK',''),
+ 'PREMIER HIGH SCHOOLS':('CHECK',''),
+ 'GREAT HEARTS TEXAS':('FORM',''),
+ 'UNIVERSITY OF TEXAS UNIVERSITY CHARTER SCHOOL':('CHECK',''),
+ 'City of Arlington':('PORTAL',''),
+ 'Tarrant County GIS':('EMAIL','openrecords@tarrantcountytx.gov'),
+ 'Texas HHSC':('EMAIL','OpenRecordsRequest@hhsc.state.tx.us')}
+
+def now():
+    return dt.datetime.now(dt.timezone.utc).isoformat()
+
+def check_one(pair):
+    meta,body=pair
+    path=meta['path']
+    kind=path.split('/')[1].split('-')[0]
+    owner=meta['recipient']
+    mode,to=CHANNELS[owner]
+    need(meta['status']=='UNSENT' and meta['route'].startswith('https://'),'Routing change')
+    parts=body.split('\n\n')
+    need(len(parts)==5 and parts[0].startswith('Subject: ') and parts[4]=='Thank you.\n'
+         and body.count(OLD)==1 and 'omit personal information' in parts[2],'Template mismatch')
+    rows=parts[3].splitlines()
+    keys=[]
+    for row in rows:
+        if kind=='school':
+            need(re.fullmatch(r'[0-9]{9} \| .+',row) and 'exclude floor plans' in body,'Campus format')
+            key=row[:9]
+        elif kind=='childcare':
+            need(re.fullmatch(r'[0-9]{5,7}(?:- [0-9]{3,4})?',row),'Operation number format')
+            need('Exclude names, home addresses' in body if 'home-status' in path else
+                 'exclude internal layouts' in body,'Childcare scope')
+            key=row
+        elif kind=='parks':
+            need(row.count(' | Cartegraph ')==1,'Park format')
+            key=row.split(' | Cartegraph ')[1]
+        else:
+            need(kind=='land' and re.fullmatch(r'[0-9]{8}',row),'Account format')
+            key=row
+        keys.append(sha((kind+'/'+key).encode()))
+    need(len(set(keys))==len(rows)==meta['items']>0,'Count or duplicate error')
+    code='AHP-'+sha((path+'\n'+'\n'.join(sorted(keys))).encode())[:16].upper()
+    subject=parts[0][9:].replace('Childcare-Home-Status','Childcare status').replace('Childcare-Centers','Childcare centers')
+    body=body.split('\n\n',1)[1].replace(OLD,LIMIT)
+    return dict(code=code,owner=owner,mode=mode,to=to,url=meta['route'],keys=keys,path=path,
+                subject=f'[{code}] {subject}',body=body,original_sha256=sha(pair[1].encode()))
+
+def check_all(packets):
+    pairs=[(x,packets[x['path']]) for x in packets['local/routing.json']]
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+        drafts=list(pool.map(check_one,pairs))
+    ids=[key for d in drafts for key in d['keys']]
+    need(len(set(ids))==len(ids) and len({d['code'] for d in drafts})==len(drafts)
+         and {d['path'] for d in drafts}=={k for k in packets if k.startswith('drafts/')},'Duplicate or missing scope')
+    return drafts
+
+def compare(path,packets,counts,snapshot):
+    need(path.is_file() and not path.is_symlink(),'Missing or linked archive')
+    with zipfile.ZipFile(path) as z:
+        manifest=json.loads(z.read('manifest.json'))
+        need(sorted(z.namelist())==sorted([*packets,'manifest.json']) and
+             manifest['format']=='ahp-requests-v1' and manifest['snapshot']==snapshot and manifest['counts']==counts
+             and manifest['screening']=='BLOCKED' and manifest['requests_sent']==0 and
+             set(manifest['files'])==set(packets),'Unexpected archive')
+        for k,v in packets.items():
+            data=(v if isinstance(v,str) else json.dumps(v,indent=2,sort_keys=True)).encode()
+            need(z.read(k)==data and sha(data)==manifest['files'][k],'Draft differs from evidence: '+k)
+    return check_all(packets)
+
+def audit():
+    r=m['replay']()
+    q,held=a['verify'](r)
+    packets,counts=a['assemble'](r,q,held,base/r['snapshot'])
+    drafts=compare(out/'request-drafts.zip',packets,counts,r['snapshot'])
+    need(read(base/'latest.json')['snapshot']==r['snapshot'] and a['verify'](r)==(q,held),'Source changed')
+    return r['snapshot'],drafts
+
+def setup(db):
+    db.executescript("""
+    CREATE TABLE IF NOT EXISTS cases(code TEXT PRIMARY KEY, prepared TEXT, body_hash TEXT);
+    CREATE TABLE IF NOT EXISTS reserved(item TEXT PRIMARY KEY, code TEXT);
+    CREATE TABLE IF NOT EXISTS events(digest TEXT PRIMARY KEY,code TEXT,kind TEXT,stamp TEXT);
+    """)
+
+def state(db,d):
+    code=d['code']
+    events={x[0] for x in db.execute('SELECT kind FROM events WHERE code=?',(code,))}
+    for kind in ['FEE_HOLD','REPLY_REVIEW','SENT_RECORDED']:
+        if kind in events: return kind
+    if db.execute('SELECT 1 FROM cases WHERE code=?',(code,)).fetchone(): return 'PREPARED'
+    if any(db.execute('SELECT 1 FROM reserved WHERE item=?',(k,)).fetchone() for k in d['keys']):
+        return 'OVERLAP_HOLD'
+    return 'ROUTE_HOLD' if d['mode']=='CHECK' else 'REVIEW'
+
+def prepare(db,d,folder):
+    need(state(db,d)=='REVIEW','Already prepared, overlapping or held')
+    if d['mode']=='EMAIL':
+        msg=EmailMessage(policy=email.policy.SMTP)
+        msg['X-Unsent']='1'
+        msg['To']=d['to']
+        msg['Subject']=d['subject']
+        msg.set_content(d['body'])
+        payload=msg.as_bytes()
+        suffix='.eml'
+    else:
+        payload=(d['subject']+'\n\n'+d['body']).encode()
+        suffix='.txt'
+    target=folder/(d['code']+suffix)
+    with db:
+        db.execute('INSERT INTO cases VALUES(?,?,?)',(d['code'],now(),sha(payload)))
+        db.executemany('INSERT INTO reserved VALUES(?,?)',[(x,d['code']) for x in d['keys']])
+        with target.open('xb') as f:
+            f.write(payload)
+            f.flush()
+            os.fsync(f.fileno())
+    return target
+
+def verify_prepared(db,folder):
+    for code,digest in db.execute('SELECT code,body_hash FROM cases'):
+        need(TOKEN.fullmatch(code),'Unexpected registry ID')
+        files=list(folder.glob(code+'.*'))
+        need(len(files)==1 and files[0].is_file() and not files[0].is_symlink()
+             and sha(files[0].read_bytes())==digest,'Missing or changed prepared copy '+code)
+
+def response(db,data,forced=None,sent=False):
+    message=email.parser.BytesParser(policy=email.policy.default).parsebytes(data)
+    subject=str(message.get('Subject',''))
+    tokens=set(TOKEN.findall(subject))
+    if forced:
+        need(not tokens or tokens=={forced},'Conflicting reference')
+        tokens={forced}
+    if len(tokens)!=1: return 'UNMATCHED'
+    code=next(iter(tokens))
+    if not db.execute('SELECT 1 FROM cases WHERE code=?',(code,)).fetchone(): return 'UNMATCHED'
+    digest=sha(data)
+    prior=db.execute('SELECT code,kind FROM events WHERE digest=?',(digest,)).fetchone()
+    if prior:
+        need(prior[0]==code,'Receipt already linked')
+        return 'DUPLICATE'
+    if sent:
+        need(forced and not message.get('X-Unsent') and message.get('Date') and message.get('From')
+             and message.get('Message-ID') and db.execute('SELECT body_hash FROM cases WHERE code=?',(code,)).fetchone()[0]!=digest,
+             'Use an actual sent message or portal acknowledgment')
+        need(tokens=={forced} and forced in subject,'Missing case reference in sent subject')
+        kind='SENT_RECORDED'
+    else:
+        body=[subject]
+        for part in message.walk():
+            if part.get_content_maintype()=='text' and not part.get_filename():
+                body.append((part.get_payload(decode=True) or b'').decode('utf8','replace'))
+        import html
+        text=html.unescape(re.sub('<[^>]*>', '', '\n'.join(body)))
+        kind='FEE_HOLD' if FEE.search(text) or any(x.get_filename() for x in message.walk()) else 'REPLY_REVIEW'
+    with db: db.execute('INSERT INTO events VALUES(?,?,?,?)',(digest,code,kind,now()))
+    return kind
+
+def message_bytes(p):
+    need(p.is_file() and not p.is_symlink() and p.suffix.lower()=='.eml' and 0<p.stat().st_size<=25000000,
+         'Expected a regular .eml up to 25 MB')
+    return p.read_bytes()
+
+def main():
+    os.umask(0o077)
+    parser=argparse.ArgumentParser()
+    parser.add_argument('action',choices=['audit','stage','prepare','sent','reply','scan','status'],nargs='?',default='audit')
+    parser.add_argument('code',nargs='?')
+    parser.add_argument('file',type=Path,nargs='?')
+    args=parser.parse_args()
+    m['private'](base)
+    m['private'](out)
+    for p in (HOME,HOME/'inbox',HOME/'prepared'):
+        p.mkdir(mode=0o700,exist_ok=True)
+        m['private'](p)
+    with (HOME/'lock').open('a') as lock:
+        fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        ledger=HOME/'cases.sqlite'
+        need(not ledger.is_symlink(),'Linked ledger')
+        need(ledger.exists() or not any((HOME/'prepared').iterdir()),'Missing tracking ledger')
+        db=sqlite3.connect(ledger)
+        setup(db)
+        if args.action in ('audit','stage','prepare'):
+            with (base/'lock').open('a') as gate:
+                for attempt in range(2):
+                    try:
+                        fcntl.flock(gate,fcntl.LOCK_EX|fcntl.LOCK_NB)
+                        break
+                    except BlockingIOError:
+                        if attempt: raise
+                        time.sleep(1)
+                snapshot,drafts=audit()
+                verify_prepared(db,HOME/'prepared')
+                if args.action=='stage':
+                    for d in drafts:
+                        if state(db,d)=='REVIEW':
+                            print('UNSENT',prepare(db,d,HOME/'prepared'))
+                if args.action=='prepare':
+                    selected=[d for d in drafts if d['code']==args.code]
+                    need(len(selected)==1,'Unknown current ID')
+                    print('UNSENT',prepare(db,selected[0],HOME/'prepared'))
+                index=[{k:v for k,v in d.items() if k!='body'}|{'items':len(d['keys'])} for d in drafts]
+                a['b']['write'](HOME/'audit.json',dict(snapshot=snapshot,checked=now(),drafts=index))
+                print('AUDIT PASS',len(index),'| $0 LIMIT ON PREPARED COPIES | NO TRANSMISSION')
+        if args.action in ('sent','reply'):
+            need(args.code and args.file,'Provide ID and receipt.eml')
+            print(response(db,message_bytes(args.file),args.code,args.action=='sent'))
+        if args.action in ('scan','stage'):
+            for p in sorted((HOME/'inbox').glob('*.eml')):
+                try: print(response(db,message_bytes(p)))
+                except (ValueError,OSError,RecursionError): print('UNMATCHED: review inbox')
+        index=read(HOME/'audit.json')['drafts']
+        for d in index:
+            need(d['items']==len(d['keys']),'Index drift')
+            print(d['code'],state(db,d),d['mode'],d['items'],d['owner'])
+        for row in db.execute('SELECT cases.code,prepared,kind,stamp FROM cases LEFT JOIN events USING(code) ORDER BY prepared,stamp'):
+            print('HISTORY',*row)
+        db.close()
+if __name__=='__main__':
+    main()

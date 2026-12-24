@@ -1,0 +1,10 @@
+[Unit]
+Description=Index local AHP reply files without opening attachments
+After=ahp-track.service
+[Service]
+Type=oneshot
+UMask=0077
+NoNewPrivileges=yes
+RestrictAddressFamilies=AF_UNIX
+ExecStart=/usr/bin/python3 -IB %h/.local/share/ahp-track/current/bin/track scan
+TimeoutStartSec=25
