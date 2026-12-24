@@ -37,3 +37,5 @@ Repeat setup checks the original SQL fingerprints and live server. The test comm
 Keep original data, maps, archives, local receipts and personal information outside this public repository.
 
 [Automate the offline rehearsal](docs/automation.md) to validate the local release at Linux startup and hourly.
+
+[Permanent storage and recovery](docs/storage.md) adds a pre-import restore drill and an empty-host upgrade. No existing records are loaded into the host.

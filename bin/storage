@@ -1,0 +1,267 @@
+#!/usr/bin/python3
+"""AHP storage migration and physical restore drill. 2026-12-24."""
+import argparse, datetime, fcntl, hashlib, json, os, re, runpy, shutil, subprocess, tempfile
+from pathlib import Path
+
+ROOT=Path(__file__).resolve().parents[1]
+BASE=Path.home()/'.local/share/ahp'
+LIVE=BASE/'pg17'
+BACKUPS=Path.home()/'.local/state/ahp-backups'
+BIN=Path(os.environ.get('AHP_PGBIN','/usr/lib/postgresql/17/bin')).resolve()
+ENV={k:v for k,v in os.environ.items() if not k.startswith('PG')}
+ENV.update(LC_ALL='C',PROJ_NETWORK='OFF',TZ='UTC')
+MIGRATION=ROOT/'sql/003_storage.sql'
+
+def require(value,why):
+    if not value: raise RuntimeError(why)
+
+def sha(path):
+    with path.open('rb') as f: return hashlib.file_digest(f,'sha256').hexdigest()
+
+def now():
+    return datetime.datetime.now(datetime.timezone.utc).isoformat()
+
+def write(path,value):
+    with path.open('x') as f: json.dump(value,f,sort_keys=True,indent=2)
+
+def read(path):
+    return json.loads(path.read_bytes())
+
+def run(cmd,*args,body=''):
+    r=subprocess.run([str(BIN/cmd),*map(str,args)],text=True,input=body,
+                     capture_output=True,timeout=24,env=ENV)
+    error=re.search(r'\b(?:ERROR|FATAL|PANIC):.*',r.stderr)
+    require(r.returncode==0 and not error,error[0][:250] if error else r.stderr[:240] or cmd)
+    return r.stdout+r.stderr
+
+def sql(data,db,text):
+    require(not (data/'postmaster.pid').exists(),'Database must be stopped')
+    batch='\n'.join(x for x in text.splitlines() if x.strip())+"\nSELECT 'complete' AS storage_step;\n\n"
+    log=run('postgres','--single','-j','-D',data,'-c','jit=off','-c','log_min_messages=notice',
+            '-c','timezone=UTC',db,body=batch)
+    require('storage_step = "complete"' in log,'Incomplete database operation')
+    return log
+
+def tx(data,db,query):
+    return sql(data,db,'BEGIN; SET LOCAL search_path=ahp,public;\n'+query+'\nCOMMIT;')
+
+def migrate(data,db):
+    guard="""DO $$
+    DECLARE t record; occupied boolean;
+    BEGIN
+      FOR t IN SELECT tablename FROM pg_tables WHERE schemaname='ahp' LOOP
+        EXECUTE format('LOCK TABLE ahp.%I IN ACCESS EXCLUSIVE MODE',t.tablename);
+        EXECUTE format('SELECT EXISTS(SELECT FROM ahp.%I)',t.tablename) INTO occupied;
+        IF occupied THEN RAISE EXCEPTION 'Refusing populated database'; END IF;
+      END LOOP;
+    END $$;""" if db=='ahp' else ''
+    tx(data,db,guard+'\n'+MIGRATION.read_text()+"\nINSERT INTO ahp_store.revision(id,migration_sha256) VALUES(3,'"+sha(MIGRATION)+"');")
+
+def retain(data,began):
+    # This adapter only accepts a disposable cluster created by the rehearsal.
+    require(data.name=='disposable' and data.resolve()!=LIVE.resolve(),'Not a disposable cluster')
+    migrate(data,'postgres')
+    tx(data,'postgres',f"UPDATE ahp.source_snapshot SET ingested_at='{began}'::timestamptz;")
+    tx(data,'postgres',"""UPDATE ahp.source_snapshot SET retrieved_at=NULL,
+    acquisition_note='Historical point source. Original collection time unknown',
+    authority='Supplied historical facility snapshot' WHERE snapshot_id='facility';""")
+    for part in (ROOT/'sql/retain.sql').read_text().split('-- phase ')[1:]:
+        label,body=part.split('\n',1)
+        tx(data,'postgres',body)
+        print('Verified',label,flush=True)
+    tx(data,'postgres','DROP SCHEMA stage CASCADE;')
+
+def stopped(data):
+    require(data.is_dir() and not data.is_symlink() and not (data/'postmaster.pid').exists(),'Not offline')
+    require((data/'PG_VERSION').read_text().strip()=='17','PostgreSQL 17 required')
+    require(re.search(r'Database cluster state:\s+shut down$',run('pg_controldata',data),re.M),'Unclean shutdown')
+
+def inventory(data):
+    stopped(data)
+    files={}
+    for p in sorted(data.rglob('*')):
+        require(not p.is_symlink() and (p.is_file() or p.is_dir()),'Unsupported link or special file')
+        files[str(p.relative_to(data))]=sha(p) if p.is_file() else None
+    stopped(data)
+    return files
+
+def backup(data,dest):
+    before=inventory(data)
+    shutil.copytree(data,dest/'cluster',symlinks=True)
+    require(before==inventory(dest/'cluster')==inventory(data),'Backup verification failed')
+    write(dest/'files.json',before)
+    return sha(dest/'files.json')
+
+def restore(archive,expected,dest):
+    require(not os.path.lexists(dest),'Restore target already exists')
+    require(sha(archive/'files.json')==expected,'Backup manifest changed')
+    files=read(archive/'files.json')
+    require(inventory(archive/'cluster')==files,'Bad backup')
+    shutil.copytree(archive/'cluster',dest,symlinks=True)
+    require(inventory(dest)==files,'Restore checksum mismatch')
+
+def tables(data,db):
+    log=sql(data,db,"""SELECT string_agg(schemaname||'.'||tablename,',' ORDER BY schemaname,tablename)
+    AS names FROM pg_tables WHERE schemaname IN ('ahp','ahp_store');""")
+    names=re.search(r'names = "([a-z_,.]+)"',log)[1].split(',')
+    require(len(names) in (16,23),'Unexpected schema size')
+    return names
+
+def summary(data,db,full):
+    names=tables(data,db)
+    result={}
+    for name in names:
+        with tempfile.TemporaryDirectory() as d:
+            f=Path(d)/'rows'
+            quoted=str(f).replace("'","''")
+            log=sql(data,db,f"""COPY (SELECT * FROM {name} ORDER BY 1,2) TO '{quoted}';
+            SELECT count(*) AS total FROM {name};""")
+            result[name]=[int(re.search(r'total = "(\d+)"',log)[1]),sha(f)]
+    count={k:v[0] for k,v in result.items() if v[0]}
+    expect={'ahp_store.revision':1} if len(names)==23 else {}
+    if full:
+        expect.update({'ahp.source_row':220093,'ahp.source_disposition':220093,'ahp.source_snapshot':4,
+                       'ahp.parcel':109599,'ahp.property':98601,'ahp.property_parcel':98603,'ahp.facility':427,
+                       'ahp_store.source_ledger':110006,'ahp_store.review':2516,'ahp_store.geometry_quarantine':61,
+                       'ahp_store.community_link':349,'ahp_store.housing':98601,'ahp_store.facility_point':427})
+    require(count==expect,'Unexpected table counts or nonempty host: '+str(count))
+    checks="""(SELECT count(*) FROM pg_views WHERE schemaname='ahp')=4 AND
+        postgis_lib_version() LIKE '3.%' AND NOT EXISTS(SELECT FROM ahp.v_qa_unreconciled_rows)
+        AND ST_Distance(ST_Point(0,0,2276),ST_Point(300,400,2276))=500"""
+    if len(names)==23:
+        checks+=" AND EXISTS(SELECT FROM ahp_store.revision WHERE id=3 AND migration_sha256='"+sha(MIGRATION)+"')"
+    if full:
+        checks+=""" AND (SELECT count(*) FROM ahp.source_snapshot WHERE ingested_at IS NOT NULL AND
+         ((snapshot_id='facility' AND retrieved_at IS NULL AND acquisition_note IS NOT NULL)
+         OR (snapshot_id<>'facility' AND retrieved_at IS NOT NULL)))=4
+         AND NOT EXISTS(SELECT FROM ahp.parcel WHERE ST_SRID(geom)<>2276 OR NOT ST_IsValid(geom,0))
+         AND (SELECT count(*) FROM ahp_store.geometry_quarantine JOIN ahp_store.review USING(source_row_id))=59"""
+    log=sql(data,db,"SELECT ("+checks+") AS storage_ok;")
+    require('storage_ok = "t"' in log,'Runtime validation failed')
+    return result
+
+def fresh_checks(data):
+    log=sql(data,'ahp',(ROOT/'sql/test_schema.sql').read_text())
+    require(log.count('NOTICE:  PASS ')==35 and 'ALL 35 CHECKS PASSED' in log,'Schema regressions failed')
+    if len(tables(data,'ahp'))==23:
+        log=sql(data,'ahp',(ROOT/'sql/test_storage.sql').read_text())
+        require('STORAGE TESTS PASSED' in log,'Storage regressions failed')
+
+def roundtrip(data,db,archive,full=False):
+    expected=summary(data,db,full)
+    manifest=backup(data,archive)
+    print('Physical backup verified',flush=True)
+    with tempfile.TemporaryDirectory(dir=archive.parent) as scratch:
+        dest=Path(scratch)/'restored'
+        restore(archive,manifest,dest)
+        require(summary(dest,db,full)==expected,'Restored table mismatch')
+        if not full:
+            fresh_checks(dest)
+            if len(expected)==16:
+                migrate(dest,db)
+                fresh_checks(dest)
+                summary(dest,db,False)
+    result=dict(verified_utc=now(),manifest_sha256=manifest,tables=expected,database=db,
+                storage_sha256=sha(MIGRATION),populated_drill=full)
+    write(archive/'verified.json',result)
+    print('Restored and compared',len(expected),'tables',flush=True)
+    return result
+
+def drill(source):
+    require(shutil.disk_usage(BACKUPS).free>4*1024**3,'Need 4 GiB free for temporary restore')
+    with tempfile.TemporaryDirectory(dir=BACKUPS) as name:
+        w=Path(name)
+        runner=runpy.run_path(str(ROOT/'bin/rehearse'))
+        runner['prepare'](source.resolve(),w)
+        began=now()
+        report=runner['load'](w)
+        data=w/'disposable'
+        retain(data,began)
+        archive=w/'backup'
+        archive.mkdir()
+        result=roundtrip(data,'postgres',archive,True)
+        # Alter only a private disposable backup after its successful restore.
+        with (archive/'cluster/PG_VERSION').open('ab') as f: f.write(b'\n')
+        try: restore(archive,result['manifest_sha256'],w/'must-not-exist')
+        except RuntimeError as e: require(str(e)=='Bad backup','Unexpected negative result')
+        else: raise RuntimeError('Changed file accepted')
+        require(not (w/'must-not-exist').exists(),'Corrupt backup was copied')
+    require(not w.exists(),'Scratch cleanup failure')
+    receipt=dict(checked_utc=now(),status='PASS',temporary_cluster_removed=True,
+                 rows={k:v[0] for k,v in result['tables'].items()},physical_and_logical_match=True,
+                 changed_file_rejected=True,source_rows=report['source_rows'],storage_sha256=sha(MIGRATION),
+                 retain_sha256=sha(ROOT/'sql/retain.sql'),runner_sha256=sha(Path(__file__)),
+                 postgis=report['postgis'],postgres=report['postgres'])
+    write(BACKUPS/('drill-'+now().replace(':','-')+'.json'),receipt)
+    print(json.dumps(receipt,indent=2))
+
+def prepare():
+    require(BASE.is_dir() and not BASE.is_symlink() and BASE.stat().st_uid==os.getuid()
+            and not BASE.stat().st_mode & 0o077,'Unsafe AHP base')
+    lock=(BASE/'lock').open('a')
+    fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+    require(not LIVE.is_symlink() and (LIVE/'PG_VERSION').read_text().strip()=='17','Unexpected cluster')
+    hashes=read(ROOT/'docs/lab-test.json')['files']
+    require(read(LIVE/'ahp-receipt.json')['files']==hashes and
+            all(sha(ROOT/f)==h for f,h in hashes.items()),'Foundation mismatch')
+    require(shutil.disk_usage(BACKUPS).free>1024**3,'Need 1 GiB free for empty-cluster backups')
+    online=(LIVE/'postmaster.pid').exists()
+    def probe():
+        msg=run('psql','-X','-w','-U',__import__('pwd').getpwuid(os.getuid()).pw_name,
+                '-h',BASE/'socket','-p','55432','-d','ahp','-At','-v','ON_ERROR_STOP=1',
+                '-c',"""SELECT current_setting('data_directory'),current_setting('listen_addresses'),
+                (SELECT count(*) FROM ahp.source_row),postgis_lib_version(),
+                (SELECT count(*) FROM pg_tables WHERE schemaname='ahp_store')""").strip()
+        require(msg.startswith(f'{LIVE}||0|3.'),'Unexpected database or populated ledger')
+        return msg
+    if online:
+        probe()
+        run('pg_ctl','-D',LIVE,'-w','-t','12','stop','-m','smart')
+    try:
+        stopped(LIVE)
+        original=tables(LIVE,'ahp')
+        if len(original)==16:
+            before=Path(tempfile.mkdtemp(prefix='before-'+now()[:10]+'-',dir=BACKUPS))
+            print('BEFORE',before,flush=True)
+            roundtrip(LIVE,'ahp',before)
+            # Precondition rechecked inside the same transaction as the DDL.
+            migrate(LIVE,'ahp')
+        after=Path(tempfile.mkdtemp(prefix='ready-'+now()[:10]+'-',dir=BACKUPS))
+        print('READY BACKUP',after,flush=True)
+        roundtrip(LIVE,'ahp',after)
+    finally:
+        if online and not (LIVE/'postmaster.pid').exists():
+            run('pg_ctl','-D',LIVE,'-w','-t','12','-l',BASE/'postgres.log','start')
+    if online:
+        require(probe().endswith('|7'),'Missing storage tables')
+    print('PASS | 16 empty application tables | 7 storage tables | restore verified |',
+          'ONLINE' if online else 'remains stopped')
+
+def verify_copy(folder):
+    require(folder.resolve().parent==BACKUPS.resolve() and not folder.is_symlink(),'Use an original local backup')
+    receipt=read(folder/'verified.json')
+    require(receipt['database']=='ahp' and not receipt['populated_drill'],'Wrong backup type')
+    with tempfile.TemporaryDirectory(dir=BACKUPS) as scratch:
+        clone=Path(scratch)/'restored'
+        restore(folder,receipt['manifest_sha256'],clone)
+        require(summary(clone,'ahp',False)==receipt['tables'],'Restore differs')
+        fresh_checks(clone)
+    print('PASS | recovery copy checked in isolation')
+
+if __name__=='__main__':
+    os.umask(0o077)
+    parser=argparse.ArgumentParser(description=__doc__)
+    sub=parser.add_subparsers(dest='action',required=True)
+    sub.add_parser('drill').add_argument('source',type=Path)
+    sub.add_parser('prepare')
+    sub.add_parser('verify').add_argument('folder',type=Path)
+    args=parser.parse_args()
+    require(os.getuid()!=0,'Never run as root')
+    BACKUPS.mkdir(parents=True,mode=0o700,exist_ok=True)
+    require(not BACKUPS.is_symlink() and BACKUPS.stat().st_uid==os.getuid()
+            and not BACKUPS.stat().st_mode & 0o077,'Unsafe backup folder')
+    lock=(BACKUPS/'lock').open('a')
+    fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+    if args.action=='drill': drill(args.source)
+    elif args.action=='prepare': prepare()
+    else: verify_copy(args.folder)
