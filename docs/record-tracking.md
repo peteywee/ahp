@@ -23,10 +23,10 @@ The new installer uses a separate local register under ~/.local/state/ahp-eviden
 | Arlington Classics Academy | 1 | Email |
 | Texas Leadership Public Schools | 1 | Email |
 | Jean Massieu Academy | 1 | Email |
-| Manara Academy | 1 | Hold pending delivery method check |
-| Newman International Academy | 3 | Hold pending department confirmation |
-| Premier High Schools | 1 | Hold pending operator confirmation |
-| UT University Charter School | 1 | Hold pending campus custodian confirmation |
+| Manara Academy | 1 | Email to the board-designated HR address |
+| Newman International Academy | 3 | General information email for public information requests |
+| Premier High Schools | 1 | ResponsiveEd manual email, exact subject and contact fields required |
+| UT University Charter School | 1 | UT Austin public information portal |
 
 These counts describe the initial configuration. The signed-in user's archive determines actual rows. Official school routing pages are in request-routes.json. The other source pages are [Tarrant County](https://www.tarrantcountytx.gov/content/main/en/county/website-use/public-information-act.html), [City](https://www.arlingtontx.gov/Government/Records) and [HHSC](https://fhb.hhs.texas.gov/handbooks/child-care-regulation-handbook/8100-information-general-release).
 
@@ -44,3 +44,14 @@ tracker="$HOME/.local/share/ahp-track/current/bin/track"
 - Save received .eml copies to ~/.local/state/ahp-evidence/tracking/inbox. The inbox watcher indexes the subject token. For a portal acknowledgment without a token, use `/usr/bin/python3 -IB "$tracker" reply AHP-0123456789ABCDEF /absolute/path/receipt.eml`. Only link messages you have verified. File hashes suppress duplicates. The register does not authenticate senders or read attachments.
 - A fee keyword, quoted fee language or a named attachment can cause a conservative FEE_HOLD. It persists through later responses. Manually inspect all correspondence and deadlines, even REPLY_REVIEW. No automatic follow-ups, fee acceptance, payment, case closure or boundary promotion. Gmail notifications are separate and do not populate this ledger.
 - A repeated ID or previously reserved row blocks fresh preparation. If a batch changes, inspect OVERLAP_HOLD privately. Keep cases.sqlite and its working directory together. The database backup does not cover this directory. No tracker operation removes history. If either watcher fails, inspect the unit journal and rerun the affected service.
+
+## Routing update · 2026-12-24
+
+The 2fb20fe receipt confirms 15 prepared requests and four routing holds. The route update stages missing cases only. It keeps the prior identifiers, protected copies and ledger intact. Verify the current custodian before any release.
+
+- [Manara](https://www.manaraacademy.org/page/board-of-directors) designates hr@manaraacademy.org for electronic requests. Charges may apply.
+- [Newman](https://newmanacademy.org/required-postings) lists info@newmanacademy.org for general information. The public information directory does not list a facilities-specific recipient.
+- [ResponsiveEd](https://responsiveed.com/campuses/texas/) lists Premier Arlington. Its [instructions](https://responsiveed.com/public-information-requests/) specify publicinformation@responsiveed.com, a prescribed subject and requester contact details. This is a manual text copy. Keep the ID in the body. No contact information was inserted. Subject-only monitoring may miss these replies. Use manual reply linkage with the verified case ID.
+- [UT Charter School policy](https://utcharter.org/wp-content/uploads/2017/04/500-Open-Government-UT-UCS.pdf) directs public information responsibility to UT Austin. The [portal](https://openrecords.utexas.edu/submit-request) requires an account.
+
+The private cost-review.json is an unsent list of administrative fee inquiries, separate from the actual requests. It groups the two HHSC cases for a single cost-policy question. It omits record lists and skips cases with recorded activity. No fees are authorized. Use separate records requests for the two HHSC scopes. Subject tracking requires the IDs to remain intact. Grouped cost replies are accepted only for the two current HHSC IDs and the cost-policy subject. A fee inquiry does not count as a submitted records request. Check prior correspondence before using the list, as local and Gmail records are not synchronized.

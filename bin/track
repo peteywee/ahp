@@ -27,12 +27,12 @@ CHANNELS={
  'INTERNATIONAL LEADERSHIP OF TEXAS (ILTEXAS)':('EMAIL','recordrequests@iltexas.org'),
  'ARLINGTON CLASSICS ACADEMY':('EMAIL','csims@acaedu.net'),
  'TEXAS LEADERSHIP PUBLIC SCHOOLS':('EMAIL','Curtis.Milbourn@TexasLeadership.net'),
- 'MANARA ACADEMY':('CHECK',''),
+ 'MANARA ACADEMY':('EMAIL','hr@manaraacademy.org'),
  'JEAN MASSIEU ACADEMY':('EMAIL','schoolinfo@jmaisd.org'),
- 'NEWMAN INTERNATIONAL ACADEMY OF ARLINGTON':('CHECK',''),
- 'PREMIER HIGH SCHOOLS':('CHECK',''),
+ 'NEWMAN INTERNATIONAL ACADEMY OF ARLINGTON':('EMAIL','info@newmanacademy.org'),
+ 'PREMIER HIGH SCHOOLS':('MANUAL','publicinformation@responsiveed.com'),
  'GREAT HEARTS TEXAS':('FORM',''),
- 'UNIVERSITY OF TEXAS UNIVERSITY CHARTER SCHOOL':('CHECK',''),
+ 'UNIVERSITY OF TEXAS UNIVERSITY CHARTER SCHOOL':('PORTAL',''),
  'City of Arlington':('PORTAL',''),
  'Tarrant County GIS':('EMAIL','openrecords@tarrantcountytx.gov'),
  'Texas HHSC':('EMAIL','OpenRecordsRequest@hhsc.state.tx.us')}
@@ -72,8 +72,12 @@ def check_one(pair):
     code='AHP-'+sha((path+'\n'+'\n'.join(sorted(keys))).encode())[:16].upper()
     subject=parts[0][9:].replace('Childcare-Home-Status','Childcare status').replace('Childcare-Centers','Childcare centers')
     body=body.split('\n\n',1)[1].replace(OLD,LIMIT)
+    title=f'[{code}] {subject}'
+    if owner=='PREMIER HIGH SCHOOLS':
+        title='Public Information Request'
+        body=f'Reference: {code}\n\n'+body
     return dict(code=code,owner=owner,mode=mode,to=to,url=meta['route'],keys=keys,path=path,
-                subject=f'[{code}] {subject}',body=body,original_sha256=sha(pair[1].encode()))
+                subject=title,body=body,original_sha256=sha(pair[1].encode()))
 
 def check_all(packets):
     pairs=[(x,packets[x['path']]) for x in packets['local/routing.json']]
@@ -152,22 +156,33 @@ def verify_prepared(db,folder):
         need(len(files)==1 and files[0].is_file() and not files[0].is_symlink()
              and sha(files[0].read_bytes())==digest,'Missing or changed prepared copy '+code)
 
-def response(db,data,forced=None,sent=False):
+def response(db,data,forced=None,sent=False,group=False,allowed_pair=None):
     message=email.parser.BytesParser(policy=email.policy.default).parsebytes(data)
     subject=str(message.get('Subject',''))
     tokens=set(TOKEN.findall(subject))
+    if len(tokens)>1 and not forced and not sent:
+        # Grouped replies must never be recorded as sent records requests.
+        if len(tokens)!=2 or tokens!=allowed_pair or 'cost policy question' not in subject.lower():
+            return 'UNMATCHED'
+        if not all(db.execute('SELECT 1 FROM cases WHERE code=?',(k,)).fetchone() for k in tokens):
+            return 'UNMATCHED'
+        kinds=[]
+        for k in sorted(tokens):
+            kinds.append(response(db,data,k,False,True))
+        return 'GROUP '+','.join(kinds)
     if forced:
-        need(not tokens or tokens=={forced},'Conflicting reference')
+        need(not tokens or tokens=={forced} or (group and not sent and forced in tokens),'Conflicting reference')
         tokens={forced}
     if len(tokens)!=1: return 'UNMATCHED'
     code=next(iter(tokens))
     if not db.execute('SELECT 1 FROM cases WHERE code=?',(code,)).fetchone(): return 'UNMATCHED'
-    digest=sha(data)
+    digest=sha(code.encode()+b'\0'+data) if group else sha(data)
     prior=db.execute('SELECT code,kind FROM events WHERE digest=?',(digest,)).fetchone()
     if prior:
         need(prior[0]==code,'Receipt already linked')
         return 'DUPLICATE'
     if sent:
+        need('cost policy question' not in subject.lower(),'An inquiry is not a records submission')
         need(forced and not message.get('X-Unsent') and message.get('Date') and message.get('From')
              and message.get('Message-ID') and db.execute('SELECT body_hash FROM cases WHERE code=?',(code,)).fetchone()[0]!=digest,
              'Use an actual sent message or portal acknowledgment')
@@ -188,6 +203,27 @@ def message_bytes(p):
     need(p.is_file() and not p.is_symlink() and p.suffix.lower()=='.eml' and 0<p.stat().st_size<=25000000,
          'Expected a regular .eml up to 25 MB')
     return p.read_bytes()
+
+def batch(db,index):
+    # Public-facing inquiries contain no case inventory, addresses, or attachments.
+    groups={}
+    for d in index:
+        status=state(db,d)
+        if status!='PREPARED':
+            continue
+        route=(d['owner'],d['mode'],d['to'],d['url'])
+        groups.setdefault(route,[]).append(d['code'])
+    rows=[]
+    for (owner,mode,to,url),codes in groups.items():
+        # One administrative question per custodian, including both HHSC cases.
+        rows.append(dict(owner=owner,method=mode,contact=to,url=url,cases=sorted(codes),
+            subject='Cost policy question '+ ' '.join('['+code+']' for code in sorted(codes)),
+            body=('Hello,\n\nBefore I submit a request, does your office offer a no-cost option for '
+                  'existing electronic public records or links? Can you stop before any charge applies? '
+                  'This is a question about your process only. Please do not search for, compile, '
+                  'copy or release any records in response. My limit is $0.00. Please respond only '
+                  'if you can do so without charge.\n\nThank you.')))
+    return dict(groups=rows,fee_authorized_cents=0,transmission_enabled=False)
 
 def main():
     os.umask(0o077)
@@ -230,14 +266,20 @@ def main():
                 index=[{k:v for k,v in d.items() if k!='body'}|{'items':len(d['keys'])} for d in drafts]
                 a['b']['write'](HOME/'audit.json',dict(snapshot=snapshot,checked=now(),drafts=index))
                 print('AUDIT PASS',len(index),'| $0 LIMIT ON PREPARED COPIES | NO TRANSMISSION')
+        index=read(HOME/'audit.json')['drafts']
+        allowed_pair={d['code'] for d in index if d['owner']=='Texas HHSC'}
         if args.action in ('sent','reply'):
             need(args.code and args.file,'Provide ID and receipt.eml')
             print(response(db,message_bytes(args.file),args.code,args.action=='sent'))
         if args.action in ('scan','stage'):
             for p in sorted((HOME/'inbox').glob('*.eml')):
-                try: print(response(db,message_bytes(p)))
+                try: print(response(db,message_bytes(p),allowed_pair=allowed_pair))
                 except (ValueError,OSError,RecursionError): print('UNMATCHED: review inbox')
-        index=read(HOME/'audit.json')['drafts']
+        if args.action in ('stage','audit','prepare','scan','sent','reply'):
+            verify_prepared(db,HOME/'prepared')
+            plan=batch(db,index)
+            a['b']['write'](HOME/'cost-review.json',plan)
+            print('COST REVIEW',len(plan['groups']),'custodians | $0 | TRANSMISSION DISABLED')
         for d in index:
             need(d['items']==len(d['keys']),'Index drift')
             print(d['code'],state(db,d),d['mode'],d['items'],d['owner'])

@@ -43,7 +43,7 @@ class Tracking(unittest.TestCase):
         drafts=t['compare'](path,self.packets,self.counts,'snapshot')
         self.assertEqual(len(drafts),19)
         self.assertEqual(sum(len(d['keys']) for d in drafts),674)
-        self.assertEqual(collections.Counter(d['mode'] for d in drafts),dict(EMAIL=9,FORM=5,PORTAL=1,CHECK=4))
+        self.assertEqual(collections.Counter(d['mode'] for d in drafts),dict(EMAIL=11,FORM=5,PORTAL=2,MANUAL=1))
         for d in drafts:
             self.assertIn('$0.00',d['body'])
             self.assertNotIn(t['OLD'],d['body'])
@@ -70,7 +70,7 @@ class Tracking(unittest.TestCase):
 
     def test_hold(self):
         with self.assertRaises(ValueError):
-            t['prepare'](self.db,next(d for d in self.drafts if d['mode']=='CHECK'),self.p)
+            t['prepare'](self.db,dict(self.d,mode='CHECK'),self.p)
 
     def test_duplicate_row(self):
         key='drafts/childcare-centers-texas-hhsc.txt'
@@ -82,8 +82,8 @@ class Tracking(unittest.TestCase):
             for d in self.drafts:
                 if t['state'](self.db,d)=='REVIEW':
                     t['prepare'](self.db,d,self.p)
-        self.assertEqual(len(list(self.p.glob('*.eml'))),9)
-        self.assertEqual(len(list(self.p.glob('*.txt'))),6)
+        self.assertEqual(len(list(self.p.glob('*.eml'))),11)
+        self.assertEqual(len(list(self.p.glob('*.txt'))),8)
         data=('Subject: '+self.d['subject']+'\nMessage-ID: <test@example.org>\nDate: Thu, 24 Dec 2026 10:00:00 -0600\nFrom: sender@example.org\n\nrequest').encode()
         self.assertEqual(t['response'](self.db,data,self.d['code'],True),'SENT_RECORDED')
         self.assertEqual(t['response'](self.db,data,self.d['code'],True),'DUPLICATE')
@@ -94,3 +94,34 @@ class Tracking(unittest.TestCase):
         f.write_bytes(b'changed')
         with self.assertRaises(ValueError):
             t['verify_prepared'](self.db,self.p)
+
+    def test_upgrade_and_grouping(self):
+        changed={'MANARA ACADEMY','NEWMAN INTERNATIONAL ACADEMY OF ARLINGTON',
+                 'PREMIER HIGH SCHOOLS','UNIVERSITY OF TEXAS UNIVERSITY CHARTER SCHOOL'}
+        for d in self.drafts:
+            if d['owner'] not in changed:
+                t['prepare'](self.db,d,self.p)
+        old={f:f.read_bytes() for f in self.p.iterdir()}
+        self.assertEqual(len(old),15)
+        for d in self.drafts:
+            if t['state'](self.db,d)=='REVIEW':
+                t['prepare'](self.db,d,self.p)
+        self.assertEqual(len(list(self.p.iterdir())),19)
+        self.assertTrue(all(f.read_bytes()==data for f,data in old.items()))
+        t['verify_prepared'](self.db,self.p)
+        plan=t['batch'](self.db,self.drafts)
+        self.assertFalse(plan['transmission_enabled'])
+        self.assertEqual(len(plan['groups']),18)
+        h=next(g for g in plan['groups'] if g['owner']=='Texas HHSC')
+        self.assertEqual(len(h['cases']),2)
+        reply=('Subject: Re: '+h['subject']+'\n\nDeposit required').encode()
+        self.assertEqual(t['response'](self.db,reply),'UNMATCHED')
+        self.assertEqual(t['response'](self.db,reply,allowed_pair=set(h['cases'])),'GROUP FEE_HOLD,FEE_HOLD')
+        self.assertEqual(len(t['batch'](self.db,self.drafts)['groups']),17)
+        self.assertEqual(t['response'](self.db,reply,allowed_pair=set(h['cases'])),'GROUP DUPLICATE,DUPLICATE')
+
+    def test_manual_subject_and_identifier(self):
+        d=next(x for x in self.drafts if x['owner']=='PREMIER HIGH SCHOOLS')
+        self.assertEqual(d['subject'],'Public Information Request')
+        self.assertIn(d['code'],d['body'])
+        self.assertEqual(d['mode'],'MANUAL')
