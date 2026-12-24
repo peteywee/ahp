@@ -1,6 +1,6 @@
 # Offline checks for the import rehearsal
 
-Updated 2026-12-23 CT. Run as the Linux user who owns the consolidated release at `~/ahp/current`. Use the Debian 13 dependencies described in the README and python3-gdal. Reserve at least 2 GiB on the state filesystem. Keep the existing release and the permanent database separate.
+Updated 2026-12-24 CT. Run as the Linux user who owns the consolidated release at `~/ahp/current`. Use the Debian 13 dependencies described in the README and python3-gdal. Reserve at least 2 GiB on the state filesystem. Keep the existing release and the permanent database separate.
 
 ## Enable once
 
@@ -32,3 +32,11 @@ For systemd run `systemctl --user disable --now ahp-check.timer`. For cron use `
 ## Verification
 
 Debian amd64 completed all 35 schema checks and the full 220,093-row disposable run. Unchanged input reused the verified receipt. A modified manifest produced BLOCKED and a concurrent attempt returned BUSY. Unit files passed systemd-analyze verify. Scheduler installation and repeat installation were exercised using command doubles, including preservation of a pre-existing cron entry. Host scheduling and the ARM64 rehearsal require local verification.
+
+## Recover missing inputs locally
+
+Starting 2026-12-24, check and run preflight the pinned manifest and all existing rehearsal inputs. When a required file is absent, the runner searches for arlington-public-data-v0.6.0-2026-12-23.zip in ~/projects/arlington-public-data-v0.2.0, ~/projects and ~/ahp. It requires the original archive SHA-256 and every recovered member hash. Missing inputs are staged on the same filesystem and installed with no replacement. A changed existing file blocks the preflight. A successful restoration forces a new rehearsal. Status never writes project inputs.
+
+The original archive, permanent database and Git checkout stay untouched. Stop the timer before deliberately removing pinned inputs. Run the four offline recovery tests with /usr/bin/python3 -B -m unittest discover -s tests -v.
+
+A disposable copy of the pinned v0.6 release reproduced the missing inventory. Recovery restored the exact 54,539,904-byte file and verified every pinned input. Recheck the ARM64 host after installing this revision.

@@ -1,6 +1,7 @@
 #!/usr/bin/python3
 """Local AHP validation. Never starts or connects to the persistent database."""
 import argparse
+import zipfile
 import datetime
 import fcntl
 import hashlib
@@ -41,13 +42,52 @@ def save(path, value):
         os.fsync(tmp.fileno())
     os.replace(tmp.name, path)
 
-def fingerprint():
+ARCHIVE_SHA = '0da1539cb119997aee0c07d7de9eae8b29cc1d56f1602f7c4cdf6856f9b5c2d5'
+ARCHIVE_NAME = 'arlington-public-data-v0.6.0-2026-12-23.zip'
+PREFIX = 'arlington-public-data-v0.6.0/'
+
+def inspect_inputs():
     manifest = SOURCE/'MANIFEST.json'
     require(digest(manifest) == PIN, 'Unrecognized source manifest')
+    missing = {}
     for entry in read(manifest)['files']:
         name = entry['path']
-        if name.startswith(('data/', 'source_inputs/housing/', 'out/housing/')):
-            require(digest(SOURCE/name) == entry['sha256'], 'Source mismatch: '+name)
+        if not name.startswith(('data/', 'source_inputs/housing/', 'out/housing/')):
+            continue
+        path = SOURCE/name
+        require(path.resolve() == SOURCE.resolve()/name and not path.is_symlink(),
+                'Unexpected input link: '+name)
+        if not os.path.lexists(path):
+            missing[name] = entry['sha256']
+        else:
+            require(path.is_file() and digest(path) == entry['sha256'],
+                    'Existing input differs, left untouched: '+name)
+    return missing
+
+def restore(missing):
+    paths = [Path.home()/'projects/arlington-public-data-v0.2.0'/ARCHIVE_NAME,
+             Path.home()/'projects'/ARCHIVE_NAME, SOURCE.parent/ARCHIVE_NAME]
+    archive = next((p for p in paths if p.is_file() and digest(p)==ARCHIVE_SHA),None)
+    require(archive is not None, 'Missing '+str(len(missing))+' inputs including '+
+            next(iter(missing))+' and no verified local ZIP at '+', '.join(map(str,paths)))
+    with zipfile.ZipFile(archive) as z, tempfile.TemporaryDirectory(dir=SOURCE,prefix='.restore-') as tmp:
+        for name,expected in missing.items():
+            stage=Path(tmp)/name
+            stage.parent.mkdir(parents=True,exist_ok=True)
+            with z.open(PREFIX+name) as src, stage.open('xb') as dest:
+                shutil.copyfileobj(src,dest)
+            require(digest(stage)==expected,'Archive member mismatch: '+name)
+        for name,expected in missing.items():
+            path=SOURCE/name
+            path.parent.mkdir(parents=True,exist_ok=True)
+            require(path.resolve()==SOURCE.resolve()/name,'Unexpected restore path: '+name)
+            os.link(Path(tmp)/name,path)  # atomic, refuses replacement
+            require(digest(path)==expected,'Recovered checksum mismatch: '+name)
+            print('RESTORED',name,flush=True)
+
+def fingerprint():
+    missing=inspect_inputs()
+    require(not missing,'Missing inputs during verification: '+str(list(missing)[:3]))
     reference = read(ROOT/'docs/rehearsal.json')
     files = {**reference['importer'], **read(ROOT/'docs/lab-test.json')['files']}
     for name, expected in files.items():
@@ -78,9 +118,15 @@ def execute(mode):
     record = {'started_utc':now(),'status':'RUNNING','host_arch':platform.machine()}
     save(latest, record)
     try:
+        missing = inspect_inputs()
+        if missing:
+            record.update(stage='recovery',missing_inputs=sorted(missing))
+            save(latest,record)
+            restore(missing)
+            record['restored_inputs']=sorted(missing)
         key = fingerprint()
         record['fingerprint'] = key
-        if mode == 'check' and previous.get('status')=='PASS' and previous.get('fingerprint')==key:
+        if not missing and mode == 'check' and previous.get('status')=='PASS' and previous.get('fingerprint')==key:
             receipt = STATE/previous['receipt']
             if receipt.is_file() and digest(receipt)==previous['receipt_sha256']:
                 validate(read(receipt)['import'])
