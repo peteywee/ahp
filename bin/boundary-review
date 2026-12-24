@@ -58,7 +58,7 @@ def cells(g):
         for j in range(y,Y+1):
             yield i,j
 
-def parcel_check(targets):
+def parcel_check(targets,care_keys,shapes):
     manifest=json.loads(checked(src/'MANIFEST.json',
         '9391c1385ffca8238bf7cdef2c2449683f8a10c5156b2b480d754106d95fb7b2'))
     hashes={r['path']:r['sha256'] for r in manifest['files']}
@@ -75,6 +75,7 @@ def parcel_check(targets):
         ledger[tax]=(int(r['source_id']),r['jurisdiction_status'],r['source_land_use'])
         if norm(r['address']):
             addresses[norm(r['address'])].append(tax)
+    care_ids={tax for a,ids in addresses.items() if street_key(a) in care_keys for tax in ids}
     grid=defaultdict(set)
     hits={k:[] for k in targets}
     for k,g in targets.items():
@@ -106,6 +107,10 @@ def parcel_check(targets):
             keys=set()
             for cell in cells(shape):
                 keys.update(grid.get(cell,()))
+            if tax in care_ids:
+                need(shape.IsValid(),'Invalid care parcel')
+                shapes[tax]=shape.Clone()
+                shapes[tax].FlattenTo2D()
             if not keys:
                 continue
             shape.FlattenTo2D()
@@ -120,6 +125,8 @@ def parcel_check(targets):
                     continue
                 else:
                     relation='EQUAL' if shape.Within(g) and g.Within(shape) else 'OVERLAP'
+                if k[0]=='city20':
+                    shapes[tax]=shape.Clone()
                 hits[k].append([tax,scope,use,relation])
         ds=None
         load(name)
@@ -141,14 +148,20 @@ def street_key(value):
         parts[-1]={'BLV':'BLVD','PWY':'PKWY','PLC':'PL'}.get(parts[-1],parts[-1])
     return ' '.join(parts)
 
-def projected(g):
+from functools import lru_cache
+
+@lru_cache(maxsize=1)
+def transform():
     from osgeo import osr
     a,c=osr.SpatialReference(),osr.SpatialReference()
     for s,code in [(a,4326),(c,2276)]:
         need(s.ImportFromEPSG(code)==0,'Projection unavailable')
         s.SetAxisMappingStrategy(osr.OAMS_TRADITIONAL_GIS_ORDER)
+    return osr.CoordinateTransformation(a,c)
+
+def projected(g):
     shape=g.Clone()
-    need(shape.Transform(osr.CoordinateTransformation(a,c))==0 and
+    need(shape.Transform(transform())==0 and
          not shape.IsEmpty() and shape.IsValid(),'Invalid projected shape')
     return shape
 
@@ -257,6 +270,191 @@ def details(extra,layers,addresses,schools,childcare,old,unresolved,parks,ops,hi
                 parks=park_counts,park_exceptions=exceptions),extra_schools
 
 
+# 2026-12-24. Public record indexes, never premises approvals.
+from urllib.parse import quote
+
+def record_urls():
+    owner=' OR '.join("OWNER_NAME LIKE '%"+word+"%'" for word in
+                      ['ARLINGTON','ISD','SCHOOL','EDUCATION','I S D'])
+    county='https://mapit.tarrantcounty.com/arcgis/rest/services/Dynamic/TADParcels/MapServer/0/query?where='
+    county+=quote("CITY LIKE 'ARLINGTON%' AND ("+owner+")",safe='')
+    uses=' OR '.join("UPPER(MainUse) LIKE '%"+word+"%'" for word in
+                     ['DAY CARE','CHILD CARE','DAYCARE','CHILDCARE','SCHOOL'])
+    city=b['CITY']
+    out={}
+    for name,url,fields in [
+        ('geom',county,'OBJECTID,ACCOUNT,INSTRUMENT_NO,DEED_DATE,DEED_BOOK,DEED_PAGE,LAND_SQFT'),
+        ('uses',city+'OpenData/OD_Property/MapServer/1/query?where='+quote(uses,safe=''),
+         'OBJECTID,MainUse,FOLDERYEAR,FOLDERSEQUENCE,FOLDERTYPE,STATUSDESC,ISSUEDATE,FINALDATE,PROPGISID1'),
+        ('acquisition',city+'Parks/ParksFacility/MapServer/9/query?where=1%3D1',
+         'OBJECTID,CartegraphID,Name1,psPark_Land_Acquisition,psPark_Est_Date,psPark_Acres,psPark_Acres_Inside_City,psPark_Acres_Outside_City,psPark_Owner_Type,psPark_Status,TotalAcres')]:
+        out[name]=url+'&outFields='+quote(fields,safe='')+'&outSR=4326&f=geojson'
+        out[name+'ids']=url+'&returnIdsOnly=true&f=json'
+    fields='operation_id,operation_number,operation_type,operation_status,temporarily_closed,type_of_issuance,issuance_date,conditions_on_permit,location_address_geo'
+    out['licenses']=b['TX']+quote(fields,safe='')+b['COUNTY']+'&%24limit=10000&%24order=operation_id'
+    return out
+
+urls.update(record_urls())
+
+def license_index(original,rows):
+    source={v['operation_id']:v for v in original}
+    idx={v['operation_id']:v for v in rows}
+    need(len(rows)==len(idx)==len(original) and idx.keys()==source.keys(),'HHSC issuance roster drift')
+    for k,v in idx.items():
+        need(all(source[k][a]==v[a] for a in ('operation_number','operation_type','operation_status','temporarily_closed')),
+             'HHSC issuance identity drift')
+        need(v['conditions_on_permit'] in ('YES','NO') and v['type_of_issuance'] and v['issuance_date'],
+             'Incomplete HHSC issuance')
+    return idx
+
+def record_inputs(d,folder):
+    layers={}
+    for name in ('geom','uses','acquisition'):
+        raw,ids=read(folder/name),read(folder/(name+'ids'))
+        need(raw['type']=='FeatureCollection' and not raw.get('exceededTransferLimit')
+             and not ids.get('exceededTransferLimit') and ('crs' not in raw or
+             raw['crs']['properties']['name']=='EPSG:4326'),'Incomplete or unexpected record CRS')
+        b['check_ids'](raw['features'],ids['objectIds'],'OBJECTID')
+        rows={}
+        for f in raw['features']:
+            g=ogr.CreateGeometryFromJson(json.dumps(f['geometry']))
+            need(g and not g.IsEmpty() and g.IsValid() and g.GetGeometryName() in
+                 (('POINT',) if name=='uses' else ('POLYGON','MULTIPOLYGON')),'Record geometry')
+            x,X,y,Y=g.GetEnvelope()
+            need(-99<x<=X<-95 and 31<y<=Y<34,'Record extent')
+            rows[f['id']]=(f['properties'],g)
+        layers[name]=rows
+    extra=keyed(read(folder/'acquisition')['features'])
+    original=keyed(read(d/'parks')['features'])
+    need(extra.keys()==original.keys(),'Park acquisition roster drift')
+    for k,v in extra.items():
+        need(v['geometry']==original[k]['geometry'] and v['properties']['Name1']==original[k]['properties']['Name1'],
+             'Park acquisition shape or name drift')
+    layers['licenses']=license_index(read(d/'care'),read(folder/'licenses'))
+    return layers
+
+def add_points(records,targets,ops):
+    for i,(v,g) in records['uses'].items():
+        targets['permit',i]=g
+    for op in ops:
+        if norm(op['city'])!='ARLINGTON':
+            continue
+        k=op['operation_id']
+        geo=records['licenses'][k].get('location_address_geo') or {}
+        if 'longitude' in geo and 'latitude' in geo:
+            x,y=float(geo['longitude']),float(geo['latitude'])
+            if -99<x<-95 and 31<y<34:
+                point=ogr.Geometry(ogr.wkbPoint)
+                point.AddPoint_2D(x,y)
+                targets['state',k]=point
+
+def overlap(left,right):
+    if not left.Intersects(right) or left.Touches(right):
+        return None
+    cut=left.Intersection(right)
+    need(cut is not None,'Intersection failed')
+    area=cut.GetArea()
+    if area<=0:
+        return None
+    a,c=area/left.GetArea(),area/right.GetArea()
+    need(0<a<=1.000001 and 0<c<=1.000001,'Invalid overlap')
+    return [round(a,7),round(c,7),min(a,c)>=0.99]
+
+def reconcile_records(rec,layers,shapes,hits,schools,care,parks):
+    county=rec['geom']
+    grid=defaultdict(set)
+    for i,(v,g) in county.items():
+        for cell in cells(g):
+            grid[cell].add(i)
+    refs={}
+    projected_county={}
+    def links(g):
+        local=projected(g)
+        bounds=set()
+        for cell in cells(g):
+            bounds.update(grid.get(cell,()))
+        matches={}
+        for i in sorted(bounds):
+            v,h=county[i]
+            if i not in projected_county:
+                projected_county[i]=projected(h)
+            ratios=overlap(local,projected_county[i])
+            if ratios:
+                matches[i]=ratios
+                refs[i]=v
+        return matches
+    permits={}
+    by_tax=defaultdict(list)
+    for i,(v,g) in rec['uses'].items():
+        tax=str(v['PROPGISID1'])
+        kind='school' if 'SCHOOL' in norm(v['MainUse']) else 'care'
+        relation=agreement(hits['permit',i],[tax])
+        permits[i]=dict(fields=v,relation=relation)
+        if relation=='SAME_PARCEL_LEAD' and v['STATUSDESC']=='Finaled' and v['FINALDATE']:
+            by_tax[kind,tax].append(i)
+    candidates={}
+    def parcel(tax):
+        if tax not in candidates:
+            candidates[tax]=links(shapes[tax]) if tax in shapes else None
+        return candidates[tax]
+    counts=Counter()
+    school_taxes=set()
+    plans={'ARLINGTON H S','BOWIE H S','LAMAR H S','MARTIN H S','SAM HOUSTON H S','SEGUIN H S'}
+    for i,p,g in layers['city20']:
+        v=schools[i]
+        v['historical_plan_2015']=norm(p['DISTNAME'])=='ARLINGTON ISD' and norm(p['CAMPNAME']) in plans
+        v['permit_leads']=[]
+        counts['historical_plans']+=int(v['historical_plan_2015'])
+        for tax,scope,use,relation in v['parcels']:
+            matches=parcel(tax)
+            if len(v['parcels'])==1 and scope=='IN_SCOPE' and relation=='INTERIOR':
+                v['permit_leads']=by_tax['school',tax]
+                if matches and sum(x[2] for x in matches.values())==1:
+                    counts['school_mutual_99']+=1
+                    school_taxes.add(tax)
+                    if v['batch']!='REVIEW':
+                        counts['school_99_with_address_agreement']+=1
+        counts['school_permit_leads']+=int(bool(v['permit_leads']))
+    counts['distinct_school_parcels_99']=len(school_taxes)
+    issues=Counter()
+    for k,v in care.items():
+        state=rec['licenses'][k]
+        issues[state['type_of_issuance']]+=1
+        v['issuance']={field:state[field] for field in ('operation_number','type_of_issuance','issuance_date','conditions_on_permit')}
+        counts['conditions']+=int(state['conditions_on_permit']=='YES')
+        geo=state.get('location_address_geo') or {}
+        result=point_result(hits.get(('state',k)),v['street_candidates'])
+        if result=='NO_LINK':
+            result='OUT_OF_REGION' if 'latitude' in geo and 'longitude' in geo else 'NO_COORDINATES'
+        v['state_point']=result
+        counts['state_'+result]+=1
+        v['permit_leads']=[]
+        if len(v['street_candidates'])==1:
+            tax=v['street_candidates'][0]
+            matches=parcel(tax)
+            counts['care_mutual_99']+=int(bool(matches) and sum(x[2] for x in matches.values())==1)
+            v['permit_leads']=by_tax['care',tax]
+        counts['care_permit_leads']+=int(bool(v['permit_leads']))
+    acq={v['CartegraphID']:v for v,g in rec['acquisition'].values()}
+    codes=Counter()
+    for i,p,g in layers['parks']:
+        v=parks[i]
+        a=acq[v['key']]
+        need(a['psPark_Status']==v['status'] and a['psPark_Owner_Type']==v['ownership']
+             and a['TotalAcres']==v['area_check']['published_acres'] and norm(a['psPark_Land_Acquisition']),
+             'Park acquisition attributes changed')
+        v['acquisition_index']=a
+        codes[a['psPark_Land_Acquisition']]+=1
+        v['county_overlap']=links(g)
+        counts['park_overlap']+=int(bool(v['county_overlap']))
+        counts['park_mutual_99']+=int(sum(x[2] for x in v['county_overlap'].values())==1)
+    counts.update(county_candidates=len(county),county_intersections=len(refs),city_permits=len(permits),
+                  instrument_fields=sum(bool(norm(v['INSTRUMENT_NO']).strip('0')) for v in refs.values()))
+    need(sum(issues.values())==len(care) and sum(codes.values())==len(parks),'Record totals drift')
+    return dict(counts=counts,issuance=issues,acquisition_codes=codes),dict(
+        parcel_to_county=candidates,county=refs,permits=permits,decision='REVIEW_REQUIRED')
+
+
 def run(d,extra):
     report=read(d/'review.json')
     old,_,scope=b['audit']['inputs'](src)
@@ -267,7 +465,12 @@ def run(d,extra):
         point=ogr.Geometry(ogr.wkbPoint)
         point.AddPoint_2D(r['lng'],r['lat'])
         targets['old',i]=point
-    hits,addresses,counts=parcel_check(targets)
+    supplemental=record_inputs(d,extra)
+    _,ops,index=b['childcare'](d)
+    add_points(supplemental,targets,ops)
+    shapes={}
+    hits,addresses,counts=parcel_check(targets,{street_key(o['address_line']) for o in ops
+                                               if norm(o['city'])=='ARLINGTON'},shapes)
     summary=dict(parcel_counts=counts)
     for oid,info in parks.items():
         info['parcels']=hits['parks',oid]
@@ -319,7 +522,6 @@ def run(d,extra):
     for oid,p,g in layers['city8']:
         if norm(p.get('PropertyAddress')):
             by_address[norm(p['PropertyAddress'])].append(oid)
-    _,ops,index=b['childcare'](d)
     childcare={}
     for op in ops:
         if norm(op.get('city'))!='ARLINGTON':
@@ -360,11 +562,12 @@ def run(d,extra):
     summary['park_points_by_status']=Counter(parks[p]['status'] for x in unresolved.values() for p in x.get('polygon_ids',[]))
     summary['batch'],extra_schools=details(extra,layers,addresses,schools,childcare,old,
         unresolved,parks,ops,hits,report)
-    return dict(summary=summary,tea_only_inside=extra_schools,parks=parks,schools=schools,private=private,operations=childcare,historical=unresolved,
+    summary['records'],records=reconcile_records(supplemental,layers,shapes,hits,schools,childcare,parks)
+    return dict(records=records,summary=summary,tea_only_inside=extra_schools,parks=parks,schools=schools,private=private,operations=childcare,historical=unresolved,
                 screening='BLOCKED',approved_premises=0)
 
 def fetch(folder,key):
-    subprocess.run(['curl','-q','-fsS','--proto','=https','--max-time','14','--max-filesize','5000000',
+    subprocess.run(['curl','-q','-fsS','--proto','=https','--max-time','14','--max-filesize','12000000',
                     '-o',str(folder/key),urls[key]],check=True,timeout=17)
 
 def main():
@@ -378,19 +581,22 @@ def main():
         fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
         info=read(base/'latest.json')
         d=b['verify_inputs'](info)
-        cache=base/'park-source.json'
+        cache=base/'record-sources.json'
         if mode=='fetch':
             with tempfile.TemporaryDirectory(dir=base) as tmp:
                 folder=Path(tmp)
                 with ThreadPoolExecutor(max_workers=6) as pool:
                     list(pool.map(lambda k:fetch(folder,k),urls))
                 park_check(d,folder)
+                record_inputs(d,folder)
                 payload={k:(folder/k).read_text() for k in urls}
                 hashes={k:b['digest'](folder/k) for k in urls}
                 b['write'](cache,dict(snapshot=d.name,utc=b['now'](),urls=urls,files=payload,hashes=hashes))
-                print('PARK SOURCES MATCH',d.name)
+                print('PARK AND RECORD SOURCES MATCH',d.name)
             return
+        need(not cache.is_symlink() and cache.is_file(),'Missing or linked record cache')
         record=read(cache)
+        need(set(record['files'])==set(record['hashes'])==set(urls),'Record cache inventory changed')
         need(record['snapshot']==d.name and record['urls']==urls,'Fetch the current park layers first')
         with tempfile.TemporaryDirectory(dir=base) as tmp:
             folder=Path(tmp)

@@ -83,3 +83,31 @@ class Boundaries(unittest.TestCase):
         for v in [0,None,True,float('nan')]:
             with self.assertRaises(ValueError):
                 check(g,v)
+
+    def test_mutual_overlap_rejects_partial_or_touch(self):
+        def rect(width,start=0):
+            return a['ogr'].CreateGeometryFromWkt(
+                f'POLYGON (({start} 0,{width} 0,{width} 1,{start} 1,{start} 0))')
+        self.assertIsNone(a['overlap'](rect(1),rect(2,1)))
+        self.assertFalse(a['overlap'](rect(1),rect(2))[2])
+        self.assertFalse(a['overlap'](rect(2),rect(1))[2])
+        self.assertTrue(a['overlap'](rect(1),rect(1))[2])
+
+    def test_issuance_link_requires_identity_and_status(self):
+        row=dict(operation_id='1',operation_type='Licensed Center',operation_number='001',
+                 operation_status='Y',temporarily_closed='NO',type_of_issuance='Full Permit',
+                 issuance_date='2020-01-01',conditions_on_permit='YES')
+        check=a['license_index']
+        self.assertEqual(check([row],[row]),{'1':row})
+        for bad in [[],[row,row],[dict(row,operation_number='1')],[dict(row,operation_status='N')],
+                    [dict(row,conditions_on_permit='')],[dict(row,operation_id='2')]]:
+            with self.assertRaises(ValueError):
+                check([row],bad)
+
+    def test_state_point_outlier_not_moved(self):
+        targets={}
+        row=dict(city='Arlington',operation_id='1')
+        geo=dict(latitude='0',longitude='0')
+        a['add_points'](dict(uses={},licenses={'1':dict(location_address_geo=geo)}),targets,[row])
+        self.assertFalse(targets)
+        self.assertEqual(geo,dict(latitude='0',longitude='0'))
