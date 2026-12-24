@@ -1,0 +1,86 @@
+#!/usr/bin/python3
+"""2026-12-24. Offline synthetic AHP evidence preflight tests."""
+import hashlib,json,runpy,sys,tempfile,types,unittest,zipfile
+from pathlib import Path
+from unittest.mock import patch
+
+root=Path(__file__).resolve().parent
+with patch.dict(sys.modules,osgeo=types.SimpleNamespace(ogr=types.SimpleNamespace(UseExceptions=lambda:None))):
+    batch=runpy.run_path(str(root/'evidence-batch'))
+check=batch['local_inputs']
+sha=lambda b:hashlib.sha256(b).hexdigest()
+class Inputs(unittest.TestCase):
+    def setUp(self):
+        tmp=tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        home=Path(tmp.name)
+        self.src=home/'ahp/current'
+        auto=runpy.run_path(str(root/'auto'))
+        self.page='source_inputs/housing/city_parcels_page_00000.json'
+        self.index='source_inputs/housing/city_parcels_reconciliation.json'
+        names=['source_inputs/screening/legal/'+k for k in batch['LEGAL']]
+        names+=['out/screening/facility-parcel-candidates.csv','data/facilities.json',
+                'data/arlington-boundary.geojson','out/housing/source-record-dispositions.csv',self.page]
+        self.data={k:k.encode() for k in names}
+        self.data[self.index]=json.dumps(dict(pages=[dict(path=Path(self.page).name)])).encode()
+        self.auto=auto['restore'].__globals__
+        self.auto['SOURCE']=self.src
+        self.archive=self.src.parent/auto['ARCHIVE_NAME']
+        self.archive.parent.mkdir()
+        with zipfile.ZipFile(self.archive,'w') as z:
+            for k,v in self.data.items():
+                p=self.src/k
+                p.parent.mkdir(parents=True,exist_ok=True)
+                p.write_bytes(v)
+                z.writestr(auto['PREFIX']+k,v)
+        self.auto['ARCHIVE_SHA']=sha(self.archive.read_bytes())
+        self.pin()
+        for ctx in (patch.dict(check.__globals__,SOURCE=self.src),
+                    patch.object(runpy,'run_path',return_value=self.auto),
+                    patch.object(Path,'home',return_value=home)):
+            ctx.start()
+            self.addCleanup(ctx.stop)
+    def pin(self):
+        raw=json.dumps(dict(files=[dict(path=k,sha256=sha(v)) for k,v in self.data.items()])).encode()
+        (self.src/'MANIFEST.json').write_bytes(raw)
+        self.auto['PIN']=sha(raw)
+    def test_every_input(self):
+        for name,v in self.data.items():
+            with self.subTest(name=name):
+                p=self.src/name
+                p.unlink()
+                with self.assertRaisesRegex(ValueError,'Missing evidence'):check(False)
+                self.assertFalse(p.exists())
+                self.assertEqual(check(True),1)
+                self.assertEqual(p.read_bytes(),v)
+                self.assertEqual(check(False),0)
+    def test_changed_blocks_before_restore(self):
+        p=self.src/self.page
+        p.write_bytes(b'changed')
+        q=self.src/self.index
+        q.unlink()
+        with self.assertRaisesRegex(ValueError,'differs'):check(True)
+        self.assertFalse(q.exists())
+        self.assertEqual(p.read_bytes(),b'changed')
+    def test_bad_archive(self):
+        (self.src/self.page).unlink()
+        self.archive.write_bytes(b'bad')
+        with self.assertRaisesRegex(RuntimeError,'no verified'):check(True)
+    def test_partial(self):
+        (self.src/self.page).unlink()
+        self.auto['restore']=lambda _:None
+        with self.assertRaisesRegex(ValueError,'Incomplete'):check(True)
+    def test_link(self):
+        p=self.src/'data'
+        p.rename(self.src/'other')
+        p.symlink_to('other')
+        with self.assertRaisesRegex(ValueError,'Unsafe'):check(True)
+    def test_index(self):
+        self.data[self.index]=b'{"pages":[]}'
+        (self.src/self.index).write_bytes(self.data[self.index])
+        self.pin()
+        with self.assertRaisesRegex(ValueError,'index mismatch'):check(True)
+    def test_manifest(self):
+        (self.src/'MANIFEST.json').write_bytes(b'{}')
+        with self.assertRaisesRegex(ValueError,'Source changed'):check(True)
+unittest.main()
