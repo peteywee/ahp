@@ -58,3 +58,28 @@ class Boundaries(unittest.TestCase):
             (d/'open.data').write_text(json.dumps(obj))
             with self.assertRaisesRegex(ValueError,'outline disagreement'):
                 a['park_check'](d,d)
+
+    def test_street_key_preserves_units_direction_number(self):
+        key=a['street_key']
+        self.assertEqual(key(' 12 main blv '),key('12 MAIN BLVD'))
+        self.assertEqual(key('12 MAIN PWY'),key('12 MAIN PKWY'))
+        self.assertEqual(key('12 MAIN PLC'),key('12 MAIN PL'))
+        for x in ['12 E MAIN BLVD','12 MAIN BLVD STE 2','13 MAIN BLVD','12 MAIN']:
+            self.assertNotEqual(key(x),key('12 MAIN BLV'))
+
+    def test_no_point_is_not_a_conflict(self):
+        result=a['point_result']
+        self.assertEqual(result(None,['42']),'NO_LINK')
+        self.assertEqual(result([],['42']),'NO_BASE_HIT')
+        h=[['42','IN_SCOPE','Other','INTERIOR']]
+        self.assertEqual(result(h,['43']),'CONFLICT')
+        self.assertEqual(result(h,['42','43']),'MISSING_OR_MULTIPLE')
+
+    def test_acreage_is_only_a_diagnostic(self):
+        g=a['ogr'].CreateGeometryFromWkt('POLYGON ((0 0, 330 0, 330 132, 0 132, 0 0))')
+        check=a['area_check']
+        self.assertTrue(check(g,1)['within_half_tenth'])
+        self.assertFalse(check(g,1.1)['within_half_tenth'])
+        for v in [0,None,True,float('nan')]:
+            with self.assertRaises(ValueError):
+                check(g,v)

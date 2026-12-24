@@ -28,3 +28,44 @@ Run the [pinned evidence installer](evidence-batch.md) for this revision to add 
 The first step compares extra public layers before replacing the private park cache. The second replays the pinned source report, checks the cache and parcel manifest, and scans 109,660 original parcels. It excludes all 61 quarantined geometries, including four short rings that can produce GDAL warnings. Only base parcels enter point containment and polygon intersections. Shared boundaries are not interior matches. Output stays in ~/.local/state/ahp-evidence/boundary-review.json with review flags, IDs, hashes and timestamps. The review has its own atomic publication. A successful source refresh can precede a failed boundary check. Require the service result, matching snapshot IDs and current timestamps before using the report. Staged data is never promoted to the application database.
 
 The audit tightened identity checks, duplicate operation number handling, source CRS checks, symlink rejection and state-specific private-school address handling. Local tests used a disposable database and real agency downloads. The 23 sorted table hashes matched before and after. The application still lacks approved premises and coverage evidence. No municipal map or certification was obtained and no external records requests were sent.
+
+## Discrepancy replay · 2026-12-24
+
+The Linux run at 11:58 CST restored four missing inputs, passed source verification and completed the service. The weekly timer was active. The following additional checks ran in isolation on snapshot 15cfae30… with the same original source and boundary summaries as Linux snapshot c8752a84…. The snapshots differ. Recalculate locally before relying on row-level results. The weekly check writes the new groups under summary.batch and preserves all prior flags.
+
+### Schools
+
+Of 104 municipal sites, 59 retained unflagged leads and 7 additional sites had both points inside one in-scope parcel after expanding only terminal BLV, PWY and PLC tokens to BLVD, PKWY and PL. The seven are Lamar, Venture, Nichols, Hill, Morton, Beckham and Trinity Leadership. The other 38 need review. Shared parcels, unit numbers, directionals, campus changes and missing directory entries are never resolved by abbreviation. The separate in-city TEA record for Winfree Academy Grand Prairie needs jurisdiction evidence. All 19 private records remain under review.
+
+### Childcare
+
+The 194 historical points include 156 without a usable base parcel hit. One of those lacks an exact operation link. For the 193 linked points, 155 lack a hit, 21 fall on a different parcel from a unique address, 9 lack a unique address comparison and 8 agree. The 11 additional operations remain separate. Do not reposition points.
+
+Across all 204 operations, City components agree with a unique parcel address in 49 cases after suffix expansion, including cases with conflicting historical evidence. Exclusive groups account for all records below. The historical-only and city-only groups describe available point evidence. Component matches do not establish a license.
+
+| Evidence | Count |
+|---|---:|
+| Both point sources agree | 2 |
+| City only, no linked history | 3 |
+| City agrees, historical point misses | 41 |
+| Historical only | 6 |
+| Different parcel | 21 |
+| City point review | 3 |
+| Historical point misses, no City points | 83 |
+| Address needs review | 40 |
+| Address alone | 5 |
+
+### Park outlines
+
+All 103 match across four City publications. The EPSG:2276 grid area divided by 43,560 is within 0.05 acre of the published value for 99. This tolerance is a review heuristic for tenths of an acre. No legal tolerance or survey accuracy is implied.
+
+| Park | Grid acres | GIS acres |
+|---|---:|---:|
+| Marrow Bone Spring Linear Park | 11.522570 | 11.2 |
+| Senter Park | 3.534345 | 3.4 |
+| Centennial Park | 21.951302 | 21.9 |
+| Northwest Sports Center Natural Area | 173.049398 | 173.1 |
+
+The 62 historical misses include 24 unnamed, 4 outside, 30 other named and 4 with exact names outside their outlines. Grid gaps from historical point to namesake outline are 11.07 ft at Richard Greene, 24.78 at Al Rollins, 111.39 at Fish Creek and 458.21 at Doug Russell. These diagnostics cannot establish property screening distances. [Doug Russell's City listing](https://www.arlingtontx.gov/Parks-Places/Parks-Trails/Park-Finder/Doug-Russell-Park) reports 12.6 acres while GIS reports 2.8. Keep this discrepancy even though the geometry passes the GIS area check. The [Helen Wessler site exchange](https://www.arlingtontx.gov/Parks-Places/Parks-Trails/Park-Finder/Helen-Wessler-Park) requires separate site history. The replacement outline measures 5.097 acres, consistent with the published 5.1. Its GIS status is UNDV.
+
+No operational records, private addresses or raw agency responses belong in Git. Preserve original points and quarantine. Zero premises approved. Screening stays blocked.

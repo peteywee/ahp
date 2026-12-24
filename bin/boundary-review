@@ -134,6 +134,129 @@ def agreement(hits,addresses):
         return 'SCOPE_OR_EDGE'
     return 'SAME_PARCEL_LEAD' if tax==addresses[0] else 'CONFLICT'
 
+# 2026-12-24. Preserve raw matches and queue extra evidence separately.
+def street_key(value):
+    parts=norm(value).split()
+    if len(parts)>=3 and parts[0].isdigit():
+        parts[-1]={'BLV':'BLVD','PWY':'PKWY','PLC':'PL'}.get(parts[-1],parts[-1])
+    return ' '.join(parts)
+
+def projected(g):
+    from osgeo import osr
+    a,c=osr.SpatialReference(),osr.SpatialReference()
+    for s,code in [(a,4326),(c,2276)]:
+        need(s.ImportFromEPSG(code)==0,'Projection unavailable')
+        s.SetAxisMappingStrategy(osr.OAMS_TRADITIONAL_GIS_ORDER)
+    shape=g.Clone()
+    need(shape.Transform(osr.CoordinateTransformation(a,c))==0 and
+         not shape.IsEmpty() and shape.IsValid(),'Invalid projected shape')
+    return shape
+
+def area_check(g,acres):
+    need(type(acres) in (int,float) and math.isfinite(acres) and acres>0,'Bad published acres')
+    area=g.GetArea()/43560
+    need(math.isfinite(area) and area>0,'Bad projected area')
+    return dict(published_acres=acres,grid_acres=round(area,6),
+                within_half_tenth=abs(area-acres)<=0.05)
+
+def point_result(rows,ids):
+    if rows is None:
+        return 'NO_LINK'
+    if not rows:
+        return 'NO_BASE_HIT'
+    return agreement(rows,ids)
+
+def details(extra,layers,addresses,schools,childcare,old,unresolved,parks,ops,hits,report):
+    index=defaultdict(list)
+    for address,ids in addresses.items():
+        index[street_key(address)].extend(ids)
+    school_counts=Counter()
+    for i,p,g in layers['city20']:
+        v=schools[i]
+        ids=index[street_key(p['STREET'])]
+        group='ORIGINAL' if not v['flags'] and len(ids)==1 else 'REVIEW'
+        if (not v['address'] and v['flags']==['PARCEL_REVIEW'] and
+            agreement(v['parcels'],ids)=='SAME_PARCEL_LEAD' and v['parcels']==v['tea_parcels']):
+            group='SUFFIX_LEAD'
+        v.update(street_candidates=ids,batch=group)
+        school_counts[group]+=1
+    linked={v['campus'] for v in schools.values() if v['campus']}
+    extra_schools={k:dict(parcels=hits['schools',x['object_id']],decision='REVIEW_REQUIRED')
+                   for k,x in report['public_schools'].items() if x['scope']=='inside' and k not in linked}
+    points=defaultdict(list)
+    for i,p,g in layers['city8']:
+        points[street_key(p['PropertyAddress'])].append(i)
+    ops_by_key=Counter(street_key(o['address_line']) for o in ops)
+    historical={x['leads'][0]:unresolved[x['id']]['point_parcels'] for x in report['review']
+                if x.get('relation')=='EXACT_LEAD'}
+    care_counts=Counter()
+    for o in ops:
+        op=o['operation_id']
+        if op not in childcare:
+            continue
+        v=childcare[op]
+        key=street_key(o['address_line'])
+        ids=index[key]
+        city=points[key]
+        old_hits=historical.get(op)
+        components={i:point_result(hits['city8',i],ids) for i in city}
+        prior=point_result(old_hits,ids)
+        agrees=bool(city) and all(x=='SAME_PARCEL_LEAD' for x in components.values())
+        previous=prior=='SAME_PARCEL_LEAD'
+        if o['operation_status']!='Y' or o['temporarily_closed']!='NO':
+            group='STATUS_REVIEW'
+        elif ops_by_key[key]!=1 or len(ids)!=1:
+            group='ADDRESS_REVIEW'
+        elif 'CONFLICT' in [prior,*components.values()]:
+            group='DIFFERENT_PARCEL'
+        elif city and not agrees:
+            group='CITY_POINT_REVIEW'
+        elif prior=='NO_BASE_HIT':
+            group='CITY_WITH_HISTORY_GAP' if agrees else 'NO_HISTORICAL_HIT'
+        elif old_hits is not None and not previous:
+            group='HISTORICAL_POINT_REVIEW'
+        elif agrees:
+            group='BOTH_SOURCES' if previous else 'CITY_ONLY'
+        elif previous:
+            group='HISTORICAL_ONLY'
+        else:
+            group='ADDRESS_ONLY'
+        v.update(batch=group,street_candidates=ids,component_results=components,historical_result=prior,
+                 historical_interior=previous,city_interiors=agrees)
+        care_counts[group]+=1
+    care_counts=dict(care_counts)
+    need(sum(care_counts.values())==len(childcare),'Care batch mismatch')
+    attrs=keyed(read(extra/'fac.data')['features'])
+    other=keyed(read(extra/'open.data')['features'])
+    shapes={}
+    park_counts=Counter()
+    for i,p,g in layers['parks']:
+        key=p['CartegraphID']
+        acres=attrs[key]['properties']['TotalAcres']
+        need(acres==other[key]['properties']['TotalAcres'],'Conflicting park acreage')
+        shapes[i]=projected(g)
+        info=area_check(shapes[i],acres)
+        parks[i]['area_check']=info
+        park_counts['WITHIN_0.05_AC' if info['within_half_tenth'] else 'AREA_REVIEW']+=1
+    exceptions=Counter()
+    for i,row in enumerate(old,1):
+        v=unresolved['v06-point-'+str(i)]
+        if 'exception' not in v:
+            continue
+        point=ogr.Geometry(ogr.wkbPoint)
+        point.AddPoint_2D(row['lng'],row['lat'])
+        pt=projected(point)
+        distances={j:pt.Distance(shapes[j]) for j in v['matches_name']}
+        need(all(math.isfinite(x) and x>=0 for x in distances.values()),'Distance failure')
+        v['same_name_gap_grid_ft']={j:round(x,2) for j,x in distances.items()}
+        group='NAME_CONFLICT' if distances else v['exception']
+        exceptions[group]+=1
+    need(sum(school_counts.values())==len(schools) and sum(park_counts.values())==len(parks),
+         'School or park batch mismatch')
+    return dict(schools=school_counts,tea_only_inside=len(extra_schools),care=care_counts,
+                parks=park_counts,park_exceptions=exceptions),extra_schools
+
+
 def run(d,extra):
     report=read(d/'review.json')
     old,_,scope=b['audit']['inputs'](src)
@@ -235,7 +358,9 @@ def run(d,extra):
     summary['old_school_shared_parcel']=Counter(len(x['same_base']) for x in unresolved.values() if 'same_base' in x)
     summary['park_name_conflicts']=sum(bool(x.get('matches_name')) and not x.get('polygon_ids') for x in unresolved.values())
     summary['park_points_by_status']=Counter(parks[p]['status'] for x in unresolved.values() for p in x.get('polygon_ids',[]))
-    return dict(summary=summary,parks=parks,schools=schools,private=private,operations=childcare,historical=unresolved,
+    summary['batch'],extra_schools=details(extra,layers,addresses,schools,childcare,old,
+        unresolved,parks,ops,hits,report)
+    return dict(summary=summary,tea_only_inside=extra_schools,parks=parks,schools=schools,private=private,operations=childcare,historical=unresolved,
                 screening='BLOCKED',approved_premises=0)
 
 def fetch(folder,key):
