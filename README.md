@@ -1,6 +1,6 @@
 # Arlington Housing Project
 
-Updated 2026-12-23 CT · Database foundation · No import
+Updated 2026-12-23 CT · Database foundation · Disposable import tested
 
 AHP keeps source evidence, parcel geometry, housing inventory and modeled screening separate. Individual eligibility is always NOT_ASSESSED. The sample threshold in the tests is synthetic. No local ordinance has been encoded as an active rule.
 
@@ -32,6 +32,6 @@ Repeat setup checks the original SQL fingerprints and live server. The test comm
 - [Reconciliation](docs/reconciliation.json) records all 319 archived files and the six retained versions. The consolidated workspace had 405 verified files and 64 passing offline tests with zero skips.
 - [Project scope](docs/project-scope.json) retains the Arlington-only boundary and housing grouping decisions.
 - [Database test receipt](docs/lab-test.json) records the standalone Linux run. The Chromebook startup check remains separate.
-- [Import requirements](docs/import.md) records counts and unresolved evidence. No importer is included.
+- [Import requirements](docs/import.md) records counts and unresolved evidence. [Rehearsal](docs/rehearsal.md) uses the existing source files in a disposable database only.
 
 Keep original data, maps, archives, local receipts and personal information outside this public repository.
