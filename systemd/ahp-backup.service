@@ -1,0 +1,14 @@
+[Unit]
+Description=Back up AHP and test a restored copy
+StartLimitIntervalSec=4h
+StartLimitBurst=3
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -IB %h/.local/bin/ahp-backup run
+UMask=0077
+Nice=10
+NoNewPrivileges=yes
+TimeoutStartSec=8min
+Restart=on-failure
+RestartSec=15min
