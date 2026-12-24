@@ -1,0 +1,172 @@
+#!/usr/bin/python3
+"""AHP v0.6.0 disposable rehearsal. No server connection or permanent mode."""
+import sys, argparse, csv, datetime, hashlib, json, os, re, subprocess, tempfile, time
+from pathlib import Path
+from osgeo import ogr,gdal
+ROOT=Path(__file__).resolve().parents[1]
+PIN='9391c1385ffca8238bf7cdef2c2449683f8a10c5156b2b480d754106d95fb7b2'
+datasets={'parcels':109660,'landuse':109660,'community':346,'facility':427}
+outputs={'inventory':98601,'review':2516,'ledger':110006,'links':349}
+def need(condition,why):
+    if not condition: raise ValueError(why)
+def digest(path):
+    with path.open('rb') as f: return hashlib.file_digest(f,'sha256').hexdigest()
+def read(path): return json.loads(path.read_bytes())
+def mark(msg): print(msg,file=sys.stderr,flush=True)
+def prepare(src,w):
+    raw=src/'source_inputs/housing'
+    out=src/'out/housing'
+    man=src/'MANIFEST.json'
+    need(digest(man)==PIN,'Wrong v0.6 release manifest')
+    hashes={i['path']:i['sha256'] for i in read(man)['files']}
+    def verify(path):
+        need(digest(path)==hashes[str(path.relative_to(src))],'Source checksum failure '+path.name)
+    for f in hashes:
+        if f.startswith(('source_inputs/housing/','out/housing/','data/')): verify(src/f)
+    coverage=read(out/'housing-coverage.json')
+    for label,n in outputs.items():
+        item=coverage['outputs'][label]
+        path=out/Path(item['path']).name
+        need(digest(path)==item['sha256'],'Output receipt mismatch')
+        with path.open(encoding='utf-8-sig',newline='') as f, (w/(label+'.csv')).open('w',newline='') as dest:
+            rows=csv.reader(f)
+            header=next(rows)
+            need(len(set(header))==len(header) and all(re.fullmatch('[a-z_]+',k) for k in header),'Header')
+            writer=csv.writer(dest)
+            writer.writerow(header)
+            count=0
+            for row in rows:
+                need(len(row)==len(header),'Column count')
+                writer.writerow(row)
+                count+=1
+            need(count==n,label+' count')
+    mark('CSV checksums and row counts verified')
+    summary=read(raw/'city_download_summary.json')
+    ap=read(raw/'apartments_receipt.json')
+    gdal.PushErrorHandler('CPLQuietErrorHandler')
+    ogr.UseExceptions()
+    with (w/'snap.csv').open('w',newline='') as meta:
+        snapshots=csv.writer(meta)
+        for key,n in datasets.items():
+            ids=set()
+            if key=='facility':
+                paths=[src/'data/facilities.json']
+                expected=set(range(1,n+1))
+                url='urn:sha256:'+digest(paths[0])
+                authority='Historical snapshot; ordinal ID; timestamp is local ingestion only'
+                stamp=datetime.datetime.now(datetime.timezone.utc).isoformat()
+            elif key=='community':
+                paths=[raw/'apartments_communities_raw.json']
+                expected=set(read(raw/'apartments_initial_ids.json')['objectIds'])
+                need(expected==set(read(raw/'apartments_final_ids.json')['objectIds']),'Community ID drift')
+                stamp=ap['source_dates']['community_data_retrieved_at_utc']
+                url=ap['source_chain']['feature_layer_url']
+                authority='City of Arlington'
+            else:
+                paths=[raw/i['path'] for i in read(raw/f'city_{key}_reconciliation.json')['pages']]
+                expected=set(read(raw/f'city_{key}_ids.json')['objectIds'])
+                stamp=summary['retrieval_end_utc']
+                url=summary['source_endpoints'][key]
+                authority='City of Arlington'
+            snapshots.writerow([key,authority,url,stamp,n,PIN])
+            with (w/(key+'.csv')).open('w',newline='') as dest:
+                writer=csv.writer(dest)
+                for path in paths:
+                    verify(path)
+                    doc=read(path)
+                    if key=='facility':
+                        for oid,item in enumerate(doc,1):
+                            ids.add(oid)
+                            writer.writerow([key,oid,json.dumps(item),''])
+                        continue
+                    need(not doc.get('exceededTransferLimit'),'Truncated input')
+                    geometries={}
+                    if key!='landuse': need(doc['spatialReference']['wkid']==4326,'Unexpected CRS')
+                    if key=='parcels':
+                        ds=ogr.Open(str(path))
+                        for feature in ds.GetLayer(0):
+                            g=feature.GetGeometryRef()
+                            if g: g.FlattenTo2D()
+                            geometries[feature.GetField('OBJECTID')]=g.ExportToWkb().hex() if g else ''
+                        need(len(geometries)==len(doc['features']),'OGR count mismatch')
+                    for feature in doc['features']:
+                        oid=feature['attributes']['OBJECTID']
+                        need(oid not in ids,'Duplicate source ID')
+                        ids.add(oid)
+                        writer.writerow([key,oid,json.dumps(feature,separators=(',',':')),geometries[oid] if key=='parcels' else ''])
+            need(ids==expected and len(ids)==n,key+' source ID mismatch')
+            mark(f'{key} {len(ids)} source IDs verified')
+    gdal.PopErrorHandler()
+    city=read(src/'data/arlington-boundary.geojson')['features'][0]['geometry']
+    with (w/'city.csv').open('w',newline='') as f: csv.writer(f).writerow([json.dumps(city)])
+
+def load(w):
+    data=w/'disposable'
+    bindir=Path(os.environ.get('AHP_PGBIN','/usr/lib/postgresql/17/bin')).resolve()
+    env={k:v for k,v in os.environ.items() if not k.startswith('PG')}
+    env.update(LC_ALL='C',PROJ_NETWORK='OFF')
+    def invoke(binary,*args,body=''):
+        r=subprocess.run([str(bindir/binary),*map(str,args)],env=env,text=True,input=body,capture_output=True,timeout=24)
+        error=re.search(r'\b(ERROR|FATAL|PANIC):.*',r.stderr)
+        need(not r.returncode and not error,error[0][:220] if error else r.stderr[:200])
+        return r.stdout+r.stderr
+    def sql(label,statement):
+        start=time.monotonic()
+        body="SET search_path=ahp,public; SET work_mem='96MB'; BEGIN;\n"+statement+"\nCOMMIT; SELECT 'stage_done' AS finished;"
+        body='\n'.join(line for line in body.splitlines() if line.strip())+'\n\n'
+        log=invoke('postgres','--single','-j','-D',data,'-c','jit=off','-c','log_min_messages=notice','postgres',body=body)
+        need('finished = "stage_done"' in log,'Stage did not complete '+label)
+        mark(f'{label} OK {time.monotonic()-start:.1f}s')
+        return log
+    def copy(table,name,header=False):
+        file=str(w/(name+'.csv')).replace("'","''")
+        return f"COPY {table} FROM '{file}' WITH (FORMAT csv, HEADER {str(header).lower()});"
+    invoke('initdb','-D',data,'--auth-local=peer','--auth-host=reject','--locale=C.UTF-8','-E','UTF8')
+    reference=read(ROOT/'docs/lab-test.json')['files']
+    for p,h in reference.items(): need(digest(ROOT/p)==h,'Schema changed '+p)
+    sql('schema','SET search_path=public; CREATE EXTENSION postgis;\n'+
+        '\n'.join((ROOT/'sql'/p).read_text() for p in ['001_schema.sql','002_qa_fixes.sql']))
+    create=['CREATE SCHEMA stage;',"""
+    CREATE FUNCTION stage.guard(ok boolean, label text) RETURNS void LANGUAGE plpgsql AS $$
+    BEGIN IF ok IS NOT TRUE THEN RAISE EXCEPTION 'Reconciliation failed %',label; END IF; END $$;
+    CREATE TABLE stage.raw(kind text,oid bigint,doc jsonb NOT NULL,wkb text,PRIMARY KEY(kind,oid));
+    CREATE TABLE stage.city(doc jsonb);
+    """,copy('stage.city','city'),copy('source_snapshot','snap')]
+    for label in outputs:
+        with (w/(label+'.csv')).open(newline='') as f: header=next(csv.reader(f))
+        fields=','.join('"'+x+'" text' for x in header)
+        create.extend([f'CREATE TABLE stage.{label}({fields});',copy('stage.'+label,label,True)])
+    sql('CSV staging','\n'.join(create))
+    for label in datasets:
+        sql('raw '+label,copy('stage.raw',label))
+    sections=(ROOT/'sql/rehearsal.sql').read_text().split('-- phase ')[1:]
+    need([s.splitlines()[0] for s in sections]==[
+        'source identity','geometry decode','scope check','projected parcels','source crosswalk',
+        'source dispositions','housing','verify','rollback controls','report'],'Incomplete phase list')
+    for section in sections:
+        name,body=section.split('\n',1)
+        log=sql(name,body)
+    result=json.loads(re.search(r'NOTICE:  REPORT (.*)',log)[1])
+    expected={'source_rows':220093,'dispositions':220093,'ledger_gaps':0,
+        'projected_parcels':109599,'quarantined':61,'short_rings':4,'inventory':98601,
+        'review':2516,'property_links':98603,'facility_points':427,'screening_results':0,
+        'community_links':{'INVENTORY':254,'OUTSIDE_PROJECT':1,'REVIEW_REQUIRED':94}}
+    for k,v in expected.items(): need(result[k]==v,'Unexpected total '+k)
+    for k,n in datasets.items(): need(sum(result['by_source'][k].values())==n,'Source gap '+k)
+    return result
+
+def main():
+    os.umask(0o077)
+    parser=argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('source',type=Path)
+    args=parser.parse_args()
+    with tempfile.TemporaryDirectory(prefix='ahp-rehearse-') as tmp:
+        w=Path(tmp).resolve()
+        prepare(args.source.resolve(),w)
+        report=load(w)
+    need(not w.exists(),'cleanup failed')
+    report.update(manifest_sha256=PIN,checked_utc=datetime.datetime.now(datetime.timezone.utc).isoformat(),
+        disposable_removed=True,permanent_connection=False,
+        importer={p:digest(ROOT/p) for p in ('bin/rehearse','sql/rehearsal.sql')})
+    print(json.dumps(report,indent=2,sort_keys=True))
+if __name__=='__main__': main()

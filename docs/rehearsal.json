@@ -1,0 +1,53 @@
+{
+  "by_source": {
+    "community": {
+      "EXCLUDED": 1,
+      "INCLUDED": 252,
+      "REVIEW_REQUIRED": 93
+    },
+    "facility": {
+      "REVIEW_REQUIRED": 427
+    },
+    "landuse": {
+      "EXCLUDED": 8634,
+      "INCLUDED": 98603,
+      "REVIEW_REQUIRED": 2423
+    },
+    "parcels": {
+      "EXCLUDED": 8634,
+      "INCLUDED": 98603,
+      "REVIEW_REQUIRED": 2423
+    }
+  },
+  "checked_utc": "2026-12-24T03:47:00.702224+00:00",
+  "community_links": {
+    "INVENTORY": 254,
+    "OUTSIDE_PROJECT": 1,
+    "REVIEW_REQUIRED": 94
+  },
+  "disposable_removed": true,
+  "dispositions": 220093,
+  "facility_points": 427,
+  "importer": {
+    "bin/rehearse": "3997b66c6f409521d143975f553b711799d02ddcd6c8fc14d9cfa3d7b4d5c463",
+    "sql/rehearsal.sql": "a1371415a83dbb3e22b93159142db4066aed4c7375426110c347f3976ad4bf00"
+  },
+  "inventory": 98601,
+  "ledger_gaps": 0,
+  "manifest_sha256": "9391c1385ffca8238bf7cdef2c2449683f8a10c5156b2b480d754106d95fb7b2",
+  "negative_controls": [
+    "missing_disposition_rollback",
+    "duplicate_source_id",
+    "wrong_srid"
+  ],
+  "permanent_connection": false,
+  "postgis": "3.5.2",
+  "postgres": "17.12 (Debian 17.12-0+deb13u1)",
+  "projected_parcels": 109599,
+  "property_links": 98603,
+  "quarantined": 61,
+  "review": 2516,
+  "screening_results": 0,
+  "short_rings": 4,
+  "source_rows": 220093
+}
