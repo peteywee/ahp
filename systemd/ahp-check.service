@@ -1,0 +1,10 @@
+[Unit]
+Description=Verify local AHP source data and rehearse changes offline
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -IB %h/.local/bin/ahp check
+UMask=0077
+Nice=10
+NoNewPrivileges=yes
+TimeoutStartSec=9min

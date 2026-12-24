@@ -1,0 +1,62 @@
+#!/bin/bash
+# Run in the AHP repository with the verified full commit as argument.
+set -euo pipefail
+umask 077
+sha=${1:?Expected full Git commit}
+[[ "$sha" =~ ^[0-9a-f]{40}$ && $(git rev-parse --verify "$sha^{commit}") == "$sha" ]]
+base="$HOME/.local/share/ahp-auto"
+release="$base/$sha"
+command="$HOME/.local/bin/ahp"
+units="$HOME/.config/systemd/user"
+mkdir -p "$base" "$HOME/.local/bin" "$units"
+if [[ ! -d $release ]]; then
+    temp=$(mktemp -d "$base/install-XXXXXXXX")
+    git archive "$sha" bin sql docs systemd | tar -x -C "$temp"
+    mv -T "$temp" "$release"
+fi
+for file in bin/auto bin/rehearse bin/setup sql/{001_schema,002_qa_fixes,rehearsal,test_schema}.sql docs/{rehearsal,lab-test}.json systemd/ahp-check.{timer,service}; do
+    [[ "$(git hash-object --no-filters "$release/$file")" == "$(git rev-parse "$sha:$file")" ]] || exit 1
+done
+link_owned() {
+    local target=$1 name=$2
+    if [[ -L "$name" && $(readlink "$name") == "$base/"* ]]; then
+        ln -sfnT "$target" "$name"
+    elif [[ -e "$name" || -L "$name" ]]; then
+        echo "Existing file left unchanged: $name" >&2
+        exit 1
+    else
+        ln -s "$target" "$name"
+    fi
+}
+link_owned "$release/bin/auto" "$command"
+echo "AHP commit $sha"
+if systemctl --user show-environment >/dev/null 2>&1; then
+    for unit in ahp-check.service ahp-check.timer; do
+        if [[ -e "$units/$unit" || -L "$units/$unit" ]]; then
+            cmp -s "$release/systemd/$unit" "$units/$unit" || { echo "Existing $unit differs" >&2; exit 1; }
+        else
+            install -m 600 "$release/systemd/$unit" "$units/$unit"
+        fi
+    done
+    systemctl --user daemon-reload
+    systemctl --user enable --now ahp-check.timer
+    systemctl --user start ahp-check.service || { "$command" status; exit 1; }
+    systemctl --user is-active ahp-check.timer
+    "$command" status
+elif command -v crontab >/dev/null && pgrep -x cron >/dev/null; then
+    old=$(mktemp "$base/cron-XXXXXXXX")
+    trap 'rm -f "$old" "$old.err"' EXIT
+    if ! LC_ALL=C crontab -l >"$old" 2>"$old.err"; then
+        grep -q '^no crontab for ' "$old.err" || { cat "$old.err" >&2; exit 1; }
+    fi
+    job='/usr/bin/python3 -IB "$HOME/.local/bin/ahp" check >/dev/null 2>&1 # ahp-auto'
+    if ! grep -qF '# ahp-auto' "$old"; then
+        { cat "$old"; printf '\n@reboot %s\n17 * * * * %s\n' "$job" "$job"; } | crontab -
+    fi
+    echo "AHP cron checks enabled"
+    "$command" check
+else
+    echo 'Scheduling unavailable. No active systemd user manager or cron service.' >&2
+    "$command" check
+    exit 2
+fi

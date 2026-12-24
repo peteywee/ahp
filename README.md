@@ -35,3 +35,5 @@ Repeat setup checks the original SQL fingerprints and live server. The test comm
 - [Import requirements](docs/import.md) records counts and unresolved evidence. [Rehearsal](docs/rehearsal.md) uses the existing source files in a disposable database only.
 
 Keep original data, maps, archives, local receipts and personal information outside this public repository.
+
+[Automate the offline rehearsal](docs/automation.md) to validate the local release at Linux startup and hourly.
