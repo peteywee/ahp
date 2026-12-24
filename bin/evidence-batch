@@ -261,7 +261,7 @@ def verify_inputs(info):
     return d
 
 def local_inputs(repair):
-    """Recover only evidence dependencies omitted by the housing installer."""
+    """Check evidence and boundary-review dependencies before staging or activation."""
     auto=runpy.run_path(str(ROOT/'bin/auto'))
     need(SOURCE==auto['SOURCE'],'Source directory mismatch')
     manifest=SOURCE/'MANIFEST.json'
@@ -270,19 +270,39 @@ def local_inputs(repair):
     pins={r['path']:r['sha256'] for r in files}
     names=['source_inputs/screening/legal/'+k for k in LEGAL]
     names.append('out/screening/facility-parcel-candidates.csv')
-    missing={}
-    for name in names:
-        path=SOURCE/name
-        need(path.resolve()==SOURCE.resolve()/name and not path.is_symlink(),
-             'Unexpected evidence link: '+name)
-        if not os.path.lexists(path):
-            missing[name]=pins[name]
-        else:
-            need(path.is_file() and digest(path)==pins[name],
-                 'Existing evidence differs, left untouched: '+name)
+    prefix='source_inputs/housing/'
+    index=prefix+'city_parcels_reconciliation.json'
+    names.extend(['data/facilities.json','data/arlington-boundary.geojson',
+                  'out/housing/source-record-dispositions.csv',index])
+    pages={k for k in pins if re.fullmatch(r'source_inputs/housing/city_parcels_page_[0-9]+[.]json',k)}
+    need(pages and len(pins)==len(files),'Missing parcel pages or duplicate manifest entries')
+    names.extend(sorted(pages))
+    def inspect():
+        missing={}
+        for name in names:
+            path=SOURCE/name
+            need(name in pins,'Unpinned evidence: '+name)
+            for parent in path.relative_to(SOURCE).parents:
+                if parent!=Path('.'):
+                    folder=SOURCE/parent
+                    need(not folder.is_symlink() and
+                         (not os.path.lexists(folder) or folder.is_dir()),
+                         'Unsafe evidence directory: '+str(folder))
+            need(not path.is_symlink(),'Unexpected evidence link: '+name)
+            if not os.path.lexists(path):
+                missing[name]=pins[name]
+            else:
+                need(path.is_file() and digest(path)==pins[name],
+                     'Existing evidence differs, left untouched: '+name)
+        return missing
+    missing=inspect()
     if missing:
         need(repair,'Missing evidence inputs: '+str(list(missing)))
-        auto['restore'](missing)
+        auto['restore'](dict(missing))
+        need(not inspect(),'Incomplete evidence recovery')
+    listed=[prefix+r['path'] for r in json.loads(
+        audit['checked'](SOURCE/index,pins[index]))['pages']]
+    need(len(listed)==len(pages) and set(listed)==pages,'Parcel index mismatch')
     return len(missing)
 
 def main():
