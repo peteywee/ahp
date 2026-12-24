@@ -14,7 +14,7 @@ LIMIT=('My spending limit is $0.00. I authorize no fees, deposits, paid searches
        'postage or billable staff time. Please provide only existing electronic records or links '
        'available at no charge. If any cost would apply, stop before incurring it and notify me '
        'without charge. Do not proceed with paid work.')
-FEE=re.compile(r'\$|\b(?:fees?|charges?|costs?|payments?|deposits?|estimates?|invoice|billable|pay|balance due|cents?|usd)\b',re.I)
+FEE=re.compile(r'\$|\b(?:fees?|charges?|costs?|payments?|deposits?|estimates?|invoices?|bill(?:s|ed|ing|able)?|pay|(?:balance|total|amount)\s+due|cents?|usd|dollars?|pric(?:e[sd]?|ing)|quotes?|surcharges?|postage|prepayment|rates?)\b',re.I)
 TOKEN=re.compile(r'\bAHP-[A-F0-9]{16}\b')
 # Recipient channels checked 2026-12-24. Forms and uncertain routes have no automatic addressee.
 CHANNELS={
@@ -113,11 +113,13 @@ def setup(db):
     db.executescript("""
     CREATE TABLE IF NOT EXISTS cases(code TEXT PRIMARY KEY, prepared TEXT, body_hash TEXT);
     CREATE TABLE IF NOT EXISTS reserved(item TEXT PRIMARY KEY, code TEXT);
+    CREATE TABLE IF NOT EXISTS pending_copy(code TEXT PRIMARY KEY, suffix TEXT NOT NULL, payload BLOB NOT NULL);
     CREATE TABLE IF NOT EXISTS events(digest TEXT PRIMARY KEY,code TEXT,kind TEXT,stamp TEXT);
     """)
 
 def state(db,d):
     code=d['code']
+    if db.execute('SELECT 1 FROM pending_copy WHERE code=?',(code,)).fetchone(): return 'RECOVERY_REQUIRED'
     events={x[0] for x in db.execute('SELECT kind FROM events WHERE code=?',(code,))}
     for kind in ['FEE_HOLD','REPLY_REVIEW','SENT_RECORDED']:
         if kind in events: return kind
@@ -140,21 +142,52 @@ def prepare(db,d,folder):
         payload=(d['subject']+'\n\n'+d['body']).encode()
         suffix='.txt'
     target=folder/(d['code']+suffix)
+    need(not list(folder.glob(d['code']+'.*')),'Unexpected existing file')
+    # Persist the exact bytes with the reservations before publishing a file.
     with db:
         db.execute('INSERT INTO cases VALUES(?,?,?)',(d['code'],now(),sha(payload)))
         db.executemany('INSERT INTO reserved VALUES(?,?)',[(x,d['code']) for x in d['keys']])
+        db.execute('INSERT INTO pending_copy VALUES(?,?,?)',(d['code'],suffix,payload))
+    finish_copy(db,folder,d['code'],suffix,payload)
+    return target
+
+def finish_copy(db,folder,code,suffix,payload):
+    need(TOKEN.fullmatch(code) and suffix in ('.txt','.eml'),'Invalid pending name')
+    need(db.execute('SELECT body_hash FROM cases WHERE code=?',(code,)).fetchone()==(sha(payload),),
+         'Pending copy disagrees with ledger')
+    target=folder/(code+suffix)
+    need(all(x==target for x in folder.glob(code+'.*')),'Conflicting prepared names')
+    if not os.path.lexists(target):
         with target.open('xb') as f:
             f.write(payload)
             f.flush()
             os.fsync(f.fileno())
-    return target
+    else:
+        # A prior process may have died before committing completion.
+        need(not target.is_symlink() and target.is_file() and target.stat().st_nlink==1
+             and target.read_bytes()==payload,'Conflicting or partial copy, manual review required')
+        with target.open('rb') as existing:
+            os.fsync(existing.fileno())
+    fd=os.open(folder,os.O_RDONLY|os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    with db:
+        db.execute('DELETE FROM pending_copy WHERE code=?',(code,))
 
 def verify_prepared(db,folder):
+    for row in db.execute('SELECT code,suffix,payload FROM pending_copy').fetchall():
+        finish_copy(db,folder,*row)
+    known=set()
     for code,digest in db.execute('SELECT code,body_hash FROM cases'):
         need(TOKEN.fullmatch(code),'Unexpected registry ID')
         files=list(folder.glob(code+'.*'))
         need(len(files)==1 and files[0].is_file() and not files[0].is_symlink()
+             and files[0].suffix in ('.txt','.eml') and files[0].stat().st_nlink==1
              and sha(files[0].read_bytes())==digest,'Missing or changed prepared copy '+code)
+        known.add(files[0])
+    need(known==set(folder.iterdir()),'Unregistered prepared file, manual review required')
 
 def response(db,data,forced=None,sent=False,group=False,allowed_pair=None):
     message=email.parser.BytesParser(policy=email.policy.default).parsebytes(data)
@@ -268,6 +301,7 @@ def main():
                 print('AUDIT PASS',len(index),'| $0 LIMIT ON PREPARED COPIES | NO TRANSMISSION')
         index=read(HOME/'audit.json')['drafts']
         allowed_pair={d['code'] for d in index if d['owner']=='Texas HHSC'}
+        verify_prepared(db,HOME/'prepared')
         if args.action in ('sent','reply'):
             need(args.code and args.file,'Provide ID and receipt.eml')
             print(response(db,message_bytes(args.file),args.code,args.action=='sent'))

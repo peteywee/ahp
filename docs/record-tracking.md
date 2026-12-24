@@ -55,3 +55,11 @@ The 2fb20fe receipt confirms 15 prepared requests and four routing holds. The ro
 - [UT Charter School policy](https://utcharter.org/wp-content/uploads/2017/04/500-Open-Government-UT-UCS.pdf) directs public information responsibility to UT Austin. The [portal](https://openrecords.utexas.edu/submit-request) requires an account.
 
 The private cost-review.json is an unsent list of administrative fee inquiries, separate from the actual requests. It groups the two HHSC cases for a single cost-policy question. It omits record lists and skips cases with recorded activity. No fees are authorized. Use separate records requests for the two HHSC scopes. Subject tracking requires the IDs to remain intact. Grouped cost replies are accepted only for the two current HHSC IDs and the cost-policy subject. A fee inquiry does not count as a submitted records request. Check prior correspondence before using the list, as local and Gmail records are not synchronized.
+
+## Failure recovery and tests · 2026-12-24
+
+Run /usr/bin/python3 -IB bin/test-tracker FULL_COMMIT from the repository root. The runner reads only the specified Git objects and tests a synthetic register in temporary directories. It requires system Python with GDAL. The old standalone harness is pinned to the original failing commit.
+
+Preparation now commits a pending copy with the case and reservations before file creation. The tracker checks pending copies on startup under its lock, including during status. It recreates a missing pending copy, syncs an exact match and its directory, then clears the pending entry. An incomplete or conflicting file, unexpected file, or missing completed copy stops processing for manual review. Preserve the ledger and prepared directory together. Do not delete a conflict or revert to a tracker unaware of pending copies during recovery. After freeing space, restart ahp-track.service and verify the register. This does not repair pre-upgrade orphan files automatically.
+
+The additional fee terms are conservative heuristics. Review correspondence manually. An ordinary reply is never approval to spend. Existing recorded replies are deduplicated and are not reclassified by this change.
