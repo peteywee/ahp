@@ -22,14 +22,27 @@ class BackupTests(unittest.TestCase):
                     dict(id=folder.name,format=backup['PRIVATE'],status='PASS')))
             for name in ['manual','daily-20261210T010203000000Z','.pending-test']:
                 (root/name).mkdir()
-            backup['prune'](root)
-            self.assertEqual([p.exists() for p in copies],[False]*2+[True]*7)
-            self.assertEqual(len(list(root.iterdir())),10)
+            with self.assertRaisesRegex(RuntimeError,'Replacement'):
+                backup['prune'](root,root/'manual')
+            self.assertTrue(all(p.exists() for p in copies))
+            backup['prune'](root,copies[0])
+            self.assertEqual([p.exists() for p in copies],[True]+[False]*8)
+            self.assertEqual(len(list(root.iterdir())),4)
+            self.assertEqual(backup['archives'](root),[copies[0]])
+
+    def test_no_overlapping_runs(self):
+        with tempfile.TemporaryDirectory() as d, backup['lock'](Path(d)):
+            with self.assertRaises(BlockingIOError):
+                with backup['lock'](Path(d)):
+                    self.fail('concurrent lock')
 
     def test_failed_recovery_does_not_publish_or_rotate(self):
         with tempfile.TemporaryDirectory() as d:
             root=Path(d)
-            (root/'PG_VERSION').write_text('17')
+            previous=root/'daily-20261223T010203000000Z'
+            previous.mkdir()
+            (previous/'verified.json').write_text(json.dumps(
+                dict(id=previous.name,format=backup['PRIVATE'],status='PASS')))
             live=root/'pg'
             live.mkdir()
             (live/'PG_VERSION').write_text('17')
@@ -40,7 +53,8 @@ class BackupTests(unittest.TestCase):
                     prune=lambda *_: self.fail('premature rotation')):
                 with self.assertRaisesRegex(RuntimeError,'bad copy'):
                     backup['capture']()
-            self.assertEqual(list(root.glob('daily-*')),[])
+            self.assertEqual(list(root.glob('daily-*')),[previous])
+            self.assertEqual(backup['archives'](root),[previous])
 
     def test_strict_online_source_and_backup_verification(self):
         calls=[]
