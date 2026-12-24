@@ -10,7 +10,8 @@ command -v curl >/dev/null
 base="$HOME/.local/share/ahp-evidence"
 units="$HOME/.config/systemd/user"
 mkdir -p "$base" "$units"
-files=(bin/evidence-batch bin/audit-facilities systemd/ahp-evidence.{service,timer})
+hook=ahp-evidence.service.d/30-boundary-review.conf
+files=(bin/boundary-review "systemd/$hook" bin/evidence-batch bin/audit-facilities systemd/ahp-evidence.{service,timer})
 if [[ ! -d "$base/$rev" ]]; then
     tmp=$(mktemp -d "$base/setup-XXXXXXXX")
     git archive "$rev" "${files[@]}" | tar -x -C "$tmp"
@@ -19,7 +20,8 @@ fi
 for f in "${files[@]}"; do
     [[ $(git hash-object --no-filters "$base/$rev/$f") == $(git rev-parse "$rev:$f") ]]
 done
-for unit in ahp-evidence.{service,timer}; do
+mkdir -p "$units/ahp-evidence.service.d"
+for unit in ahp-evidence.{service,timer} "$hook"; do
     if [[ -e "$units/$unit" || -L "$units/$unit" ]]; then
         cmp -s "$base/$rev/systemd/$unit" "$units/$unit" || { echo "Different existing $unit"; exit 1; }
     else

@@ -30,3 +30,7 @@ __pycache__/
 *.sql.gz
 *.sqlite*
 *.pgpass
+/ahp-evidence/
+**/park-source.json
+**/boundary-review.json
+**/snapshot-*/review.json

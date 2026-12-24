@@ -82,6 +82,7 @@ def fetch(d,k):
 
 def check_ids(features,ids,key):
     observed=[f['id'] for f in features]
+    need(all(type(x) is int and x>=0 for x in observed+ids),'Invalid source ID')
     need(len(observed)==len(ids)==len(set(ids))>0 and set(observed)==set(ids),key+' ID drift')
     need(all(f['id']==f['properties'][key] for f in features),'ID mismatch')
 
@@ -90,10 +91,15 @@ def layer(d,key):
     ids=read(d/(key+'ids'))
     need(not obj.get('exceededTransferLimit') and not ids.get('exceededTransferLimit')
          and obj.get('type')=='FeatureCollection','Truncated '+key)
+    need('crs' not in obj or obj['crs']['properties']['name']=='EPSG:4326','Unexpected CRS')
     features=obj['features']
     check_ids(features,ids['objectIds'],LAYERS[key][1].split(',')[0])
+    required={'parks':['Name1','CartegraphID'],'city20':['CAMPNAME','STREET'],
+              'city8':['FacilityName','PropertyAddress','EstablishmentType'],
+              'schools':['USER_School_Number','USER_School_Name','USER_School_Site_Street_Address']}
     out=[]
     for f in features:
+        need(all(norm(f['properties'].get(field)) for field in required[key]),key+' incomplete identity')
         g=f['geometry']
         need(g and g['type'] in (('Polygon','MultiPolygon') if key=='parks' else ('Point',)),key+' type')
         shape=ogr.CreateGeometryFromJson(json.dumps(g))
@@ -129,7 +135,7 @@ def private(path):
                 seen.add(k)
                 if (r['PL_STABB']=='TX' and r['PL_CIT'].upper()=='ARLINGTON') or (
                     r['PSTABB']=='TX' and r['PCITY'].upper()=='ARLINGTON'):
-                    local[k]=[r['PINST'],'location' if r['PL_CIT'].upper()=='ARLINGTON' else 'mail_only']
+                    local[k]=[r['PINST'],'location' if r['PL_STABB']=='TX' and r['PL_CIT'].upper()=='ARLINGTON' else 'mail_only']
     need(len(seen)==22510,'PSS count drift')
     return local
 
@@ -140,6 +146,8 @@ def childcare(d):
     rows=read(d/'care')
     need(0<len(rows)==int(read(d/'count')[0]['count'])==len({r['operation_id'] for r in rows})
          and all(r['operation_id'] for r in rows),'HHSC count or ID drift')
+    need(len({r.get('operation_number') for r in rows})==len(rows)
+         and all(norm(r.get('operation_number')) for r in rows),'Missing or duplicate operation number')
     allowed={'Licensed Center','Registered Child-Care Home','Listed Family Home','Licensed Child-Care Home'}
     need(all(r['operation_type'] in allowed|{'Child Placing Agency','General Residential Operation'}
              for r in rows),'Review new HHSC type')
@@ -148,6 +156,9 @@ def childcare(d):
     for r in ops:
         if norm(r.get('city'))=='ARLINGTON' and norm(r.get('address_line')):
             idx[norm(r['address_line'])].append(r)
+    need(all(norm(r.get('city')) and norm(r.get('operation_name')) and norm(r.get('address_line'))
+             and r.get('operation_status') in {'Y','N'} and r.get('temporarily_closed') in {'YES','NO'}
+             for r in ops),'Incomplete operation status or address')
     return rows,ops,idx
 
 def care_relation(row,idx):
@@ -243,6 +254,12 @@ def roster(folder):
             'campus':sorted(x['properties']['USER_School_Number'] for x in read(folder/'schools')['features']),
             'park':sorted(x['properties']['CartegraphID'] for x in read(folder/'parks')['features'])}
 
+def verify_inputs(info):
+    d=snapshot(info)
+    for k,h in info['files'].items():
+        need(not (d/k).is_symlink() and digest(d/k)==h,'Changed '+k)
+    return d
+
 def main():
     os.umask(0o077)
     parser=argparse.ArgumentParser()
@@ -256,9 +273,7 @@ def main():
         pointer=BASE/'latest.json'
         if mode=='verify':
             info=read(pointer)
-            d=snapshot(info)
-            for k,h in info['files'].items():
-                need(digest(d/k)==h,'Changed '+k)
+            d=verify_inputs(info)
             result=build(d)
             need(json.loads(json.dumps(result))==read(d/'review.json'),'Replay mismatch')
         else:
@@ -271,8 +286,7 @@ def main():
                 result=build(d)
                 if pointer.exists():
                     old=read(pointer)
-                    prior=snapshot(old)
-                    need(all(digest(prior/k)==h for k,h in old['files'].items()),'Prior checksum mismatch')
+                    prior=verify_inputs(old)
                     need(roster(prior)==roster(d),'Agency roster changed. Review new or retired IDs.')
                     before=read(prior/'review.json')['summary']
                     keys=['hhsc_total','hhsc_arlington','source_counts']

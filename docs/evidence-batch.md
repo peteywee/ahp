@@ -40,3 +40,5 @@ Pause with `systemctl --user disable --now ahp-evidence.timer`. Failed checks re
 - [Texas HHSC operations](https://data.texas.gov/See-Category-Tile/HHSC-CCL-Daycare-and-Residential-Operations-Data/bc5r-88dy)
 
 Exact query URLs and source hashes are recorded locally. Fixed school editions are cached and require an explicit version review for replacement. Confirm private schools, nearby jurisdictions, missing operations and recent openings independently. No pass on this page authorizes property screening.
+
+[Boundary audit and discrepancy queues](boundary-review.md)

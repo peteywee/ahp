@@ -1,0 +1,284 @@
+#!/usr/bin/python3
+"""2026-12-24. Compare published park outlines and facility evidence without database access."""
+import argparse, csv, fcntl, io, json, math, os, runpy, subprocess, tempfile, zipfile
+from collections import Counter, defaultdict
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from osgeo import ogr
+
+ROOT=Path(__file__).resolve().parents[1]
+b=runpy.run_path(str(ROOT/'bin/evidence-batch'))
+need,read,norm,src=[b[x] for x in ['need','read','norm','SOURCE']]
+checked=b['audit']['checked']
+base=b['BASE']
+routes={'open':'OpenData/OD_Environmental/MapServer/3','fac':'Parks/ParksAmenity/MapServer/5',
+        'query':'Query/MapServer/8'}
+urls={}
+for k,path in routes.items():
+    q=b['CITY']+path+'/query?where=1%3D1'
+    fields='OBJECTID,CartegraphID,TotalAcres'
+    if k!='open':
+        fields+=',Name1,psPark_Name,psPark_Status,psPark_Access,psPark_UID,psPark_Owner_Type,psPark_Manager_Type,ParkIDGIS'
+    urls[k+'.data']=q+'&outFields='+fields.replace(',','%2C')+'&outSR=4326&f=geojson'
+    urls[k+'.ids']=q+'&returnIdsOnly=true&f=json'
+
+def keyed(features):
+    index={}
+    for f in features:
+        key=f['properties']['CartegraphID']
+        need(isinstance(key,str) and key.strip() and key not in index,'Missing or duplicate park key')
+        index[key]=f
+    return index
+
+def park_check(d,extra):
+    original=keyed(read(d/'parks')['features'])
+    sets={}
+    for k in routes:
+        obj,ids=read(extra/(k+'.data')),read(extra/(k+'.ids'))
+        need('crs' not in obj or obj['crs']['properties']['name']=='EPSG:4326','Park CRS mismatch')
+        need(obj.get('type')=='FeatureCollection' and not obj.get('exceededTransferLimit')
+             and not ids.get('exceededTransferLimit'),'Partial park response')
+        b['check_ids'](obj['features'],ids['objectIds'],'OBJECTID')
+        sets[k]=keyed(obj['features'])
+        need(sets[k].keys()==original.keys(),'Park roster mismatch')
+    result={}
+    for key,feature in original.items():
+        need(all(s[key]['geometry']==feature['geometry'] for s in sets.values()),'Park outline disagreement')
+        p=sets['fac'][key]['properties']
+        need(p==sets['query'][key]['properties'] and p['Name1']==feature['properties']['Name1'],
+             'Park attributes differ')
+        result[feature['id']]=dict(key=key,status=p['psPark_Status'],access=p['psPark_Access'],
+            ownership=p['psPark_Owner_Type'],published_geometry='FOUR_LAYER_MATCH',premises='REVIEW_REQUIRED')
+    return result
+
+def cells(g):
+    x,X,y,Y=[math.floor(v*500) for v in g.GetEnvelope()]
+    need(0<(X-x+1)*(Y-y+1)<100000,'Unsupported extent')
+    for i in range(x,X+1):
+        for j in range(y,Y+1):
+            yield i,j
+
+def parcel_check(targets):
+    manifest=json.loads(checked(src/'MANIFEST.json',
+        '9391c1385ffca8238bf7cdef2c2449683f8a10c5156b2b480d754106d95fb7b2'))
+    hashes={r['path']:r['sha256'] for r in manifest['files']}
+    def load(name):
+        return checked(src/name,hashes[name])
+    ledger={}
+    addresses=defaultdict(list)
+    raw=load('out/housing/source-record-dispositions.csv')
+    for r in csv.DictReader(io.StringIO(raw.decode('utf-8-sig'))):
+        if r['source']!='city_parcel':
+            continue
+        tax=r['parcel_id']
+        need(tax not in ledger,'Duplicate tax ID')
+        ledger[tax]=(int(r['source_id']),r['jurisdiction_status'],r['source_land_use'])
+        if norm(r['address']):
+            addresses[norm(r['address'])].append(tax)
+    grid=defaultdict(set)
+    hits={k:[] for k in targets}
+    for k,g in targets.items():
+        for cell in cells(g):
+            grid[cell].add(k)
+    seen=set()
+    skipped=0
+    malformed=0
+    prefix='source_inputs/housing/'
+    for page in json.loads(load(prefix+'city_parcels_reconciliation.json'))['pages']:
+        name=prefix+page['path']
+        load(name)
+        ds=ogr.Open(str(src/name))
+        for f in ds.GetLayer(0):
+            tax=str(f.GetField('TaxParcelId'))
+            oid,scope,use=ledger[tax]
+            need(tax not in seen and oid==f.GetField('OBJECTID'),'Parcel identity drift')
+            seen.add(tax)
+            if scope=='GEOMETRY_REVIEW':
+                skipped+=1
+                g=f.GetGeometryRef()
+                if not g or g.GetGeometryName() not in ('MULTIPOLYGON','POLYGON'):
+                    malformed+=1
+                continue
+            if f.GetField('TaxParcelType')!=1:
+                continue
+            shape=f.GetGeometryRef()
+            need(shape and not shape.IsEmpty(),'Missing parcel')
+            keys=set()
+            for cell in cells(shape):
+                keys.update(grid.get(cell,()))
+            if not keys:
+                continue
+            shape.FlattenTo2D()
+            need(shape.IsValid(),'Invalid candidate')
+            for k in keys:
+                g=targets[k]
+                if not shape.Intersects(g):
+                    continue
+                if g.GetDimension()==0:
+                    relation='INTERIOR' if shape.Contains(g) else 'EDGE'
+                elif shape.Touches(g):
+                    continue
+                else:
+                    relation='EQUAL' if shape.Within(g) and g.Within(shape) else 'OVERLAP'
+                hits[k].append([tax,scope,use,relation])
+        ds=None
+        load(name)
+    need(seen==ledger.keys() and len(seen)==109660 and skipped==61,'Parcel inventory drift')
+    return hits,addresses,dict(scanned=len(seen),quarantined=skipped,missing_or_nonpolygon_in_quarantine=malformed)
+
+def agreement(hits,addresses):
+    if len(hits)!=1 or len(addresses)!=1:
+        return 'MISSING_OR_MULTIPLE'
+    tax,scope,use,relation=hits[0]
+    if relation!='INTERIOR' or scope!='IN_SCOPE':
+        return 'SCOPE_OR_EDGE'
+    return 'SAME_PARCEL_LEAD' if tax==addresses[0] else 'CONFLICT'
+
+def run(d,extra):
+    report=read(d/'review.json')
+    old,_,scope=b['audit']['inputs'](src)
+    layers={k:b['layer'](d,k) for k in b['LAYERS']}
+    parks=park_check(d,extra)
+    targets={(layer,oid):g for layer,rows in layers.items() for oid,p,g in rows}
+    for i,r in enumerate(old,1):
+        point=ogr.Geometry(ogr.wkbPoint)
+        point.AddPoint_2D(r['lng'],r['lat'])
+        targets['old',i]=point
+    hits,addresses,counts=parcel_check(targets)
+    summary=dict(parcel_counts=counts)
+    for oid,info in parks.items():
+        info['parcels']=hits['parks',oid]
+    summary['parks']=dict(count=len(parks),status=Counter(i['status'] for i in parks.values()),
+        one_exact_parcel=sum(any(t[3]=='EQUAL' for t in i['parcels']) for i in parks.values()),
+        with_base_overlap=sum(bool(i['parcels']) for i in parks.values()))
+    schools={}
+    for oid,p,g in layers['city20']:
+        links=report['city_school_leads'][str(oid)]
+        ident=links[0] if len(links)==1 else None
+        tea=report['public_schools'].get(ident,{})
+        own=hits['city20',oid]
+        addr=addresses[norm(p['STREET'])]
+        schools[oid]=dict(campus=ident,directory=tea.get('directory'),name=tea.get('same_name'),
+            city_scope=scope(g.GetX(),g.GetY()),tea_scope=tea.get('scope'),parcels=own,
+            address=addr,agreement=agreement(own,addr),tea_parcels=hits.get(('schools',tea.get('object_id')),[]))
+    for v in schools.values():
+        v['flags']=[]
+        if v['directory'] is not True:
+            v['flags'].append('DIRECTORY_MISSING')
+        elif not v['name']:
+            v['flags'].append('NAME_CHANGED')
+        if v['tea_scope']!='inside' or v['city_scope']!='inside':
+            v['flags'].append('SCOPE_REVIEW')
+        if v['agreement']!='SAME_PARCEL_LEAD' or v['tea_parcels']!=v['parcels']:
+            v['flags'].append('PARCEL_REVIEW')
+    references=Counter(t[0] for v in schools.values() for t in v['parcels'])
+    for v in schools.values():
+        if any(references[t[0]]>1 for t in v['parcels']):
+            v['flags'].append('SHARED_SITE')
+        v['decision']='REVIEW_REQUIRED'
+    summary['schools']=dict(unflagged_leads=sum(not v['flags'] for v in schools.values()),
+        flags=Counter(f for v in schools.values() for f in v['flags']),agreement=Counter(x['agreement'] for x in schools.values()),
+        city_scope=Counter(x['city_scope'] for x in schools.values()),
+        same_parcel_both_points_and_address=sum(x['agreement']=='SAME_PARCEL_LEAD' and x['tea_parcels']==x['parcels'] for x in schools.values()))
+    private={}
+    with zipfile.ZipFile(d/'private.zip') as z, z.open('pss2324_pu.csv') as f:
+        for row in csv.DictReader(io.TextIOWrapper(f,encoding='cp1252')):
+            key=row['PPIN']
+            if key not in report['private_schools']:
+                continue
+            kind=report['private_schools'][key][1]
+            location=norm(row['PL_ADD']) if kind=='location' else ''
+            private[key]=dict(source=kind,physical_parcel_leads=addresses.get(location,[]),
+                              decision='REVIEW_REQUIRED')
+    need(private.keys()==report['private_schools'].keys(),'Private school roster drift')
+    summary['private_school_physical_leads']=sum(bool(v['physical_parcel_leads']) for v in private.values())
+    by_address=defaultdict(list)
+    for oid,p,g in layers['city8']:
+        if norm(p.get('PropertyAddress')):
+            by_address[norm(p['PropertyAddress'])].append(oid)
+    _,ops,index=b['childcare'](d)
+    childcare={}
+    for op in ops:
+        if norm(op.get('city'))!='ARLINGTON':
+            continue
+        addr=norm(op.get('address_line'))
+        ids=by_address.get(addr,[])
+        evidence={oid:hits['city8',oid] for oid in ids}
+        matches=addresses.get(addr,[])
+        childcare[op['operation_id']]=dict(city_points=evidence,address_parcels=matches,
+            agreement=bool(ids) and len(index[addr])==1 and all(
+                agreement(h,matches)=='SAME_PARCEL_LEAD' for h in evidence.values()))
+    used={x['leads'][0] for x in report['review'] if x.get('relation')=='EXACT_LEAD'}
+    for k,v in childcare.items():
+        v['historical_exact']=k in used
+        v['decision']='REVIEW_REQUIRED'
+    summary['care']=dict(city_address_and_points_agree=sum(r['agreement'] for r in childcare.values()),
+        additional_ids=len(set(childcare)-used),extra_with_city_rows=sum(bool(childcare[k]['city_points']) for k in set(childcare)-used))
+    unresolved={}
+    for i,(r,x) in enumerate(zip(old,report['review'],strict=True),1):
+        need(x['id']=='v06-point-'+str(i) and x['kind']==r['type'],'Historical ID drift')
+        h=hits['old',i]
+        rec=dict(point_parcels=h,scope=scope(r['lng'],r['lat']),decision='REVIEW_REQUIRED')
+        if r['type']=='park':
+            rec['polygon_ids']=x['interior']
+            rec['matches_name']=[j for j,p,g in layers['parks'] if norm(p['Name1'])==norm(r['name'])]
+            if not x['interior']:
+                rec['exception']='OUTSIDE' if rec['scope']!='inside' else (
+                    'UNNAMED' if norm(r['name']) in ('','(UNNAMED)') else 'NAMED')
+        if r['type']=='school':
+            rec['same_base']=[j for j,v in schools.items() if len(h)==1 and h[0][-1]=='INTERIOR' and v['parcels']==h]
+        if r['type']=='daycare':
+            rec['leads']=x['leads']
+            rec['inspection_ids']=by_address.get(norm(r.get('addr')),[])
+        unresolved[x['id']]=rec
+    summary['old_park_exceptions']=Counter(x['exception'] for x in unresolved.values() if 'exception' in x)
+    summary['old_school_shared_parcel']=Counter(len(x['same_base']) for x in unresolved.values() if 'same_base' in x)
+    summary['park_name_conflicts']=sum(bool(x.get('matches_name')) and not x.get('polygon_ids') for x in unresolved.values())
+    summary['park_points_by_status']=Counter(parks[p]['status'] for x in unresolved.values() for p in x.get('polygon_ids',[]))
+    return dict(summary=summary,parks=parks,schools=schools,private=private,operations=childcare,historical=unresolved,
+                screening='BLOCKED',approved_premises=0)
+
+def fetch(folder,key):
+    subprocess.run(['curl','-q','-fsS','--proto','=https','--max-time','14','--max-filesize','5000000',
+                    '-o',str(folder/key),urls[key]],check=True,timeout=17)
+
+def main():
+    os.umask(0o077)
+    parser=argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('action',choices=['fetch','check'])
+    mode=parser.parse_args().action
+    need(base.is_dir() and not base.is_symlink() and base.stat().st_uid==os.getuid()!=0
+         and not base.stat().st_mode&0o077,'Private evidence directory required')
+    with (base/'lock').open('a') as lock:
+        fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        info=read(base/'latest.json')
+        d=b['verify_inputs'](info)
+        cache=base/'park-source.json'
+        if mode=='fetch':
+            with tempfile.TemporaryDirectory(dir=base) as tmp:
+                folder=Path(tmp)
+                with ThreadPoolExecutor(max_workers=6) as pool:
+                    list(pool.map(lambda k:fetch(folder,k),urls))
+                park_check(d,folder)
+                payload={k:(folder/k).read_text() for k in urls}
+                hashes={k:b['digest'](folder/k) for k in urls}
+                b['write'](cache,dict(snapshot=d.name,utc=b['now'](),urls=urls,files=payload,hashes=hashes))
+                print('PARK SOURCES MATCH',d.name)
+            return
+        record=read(cache)
+        need(record['snapshot']==d.name and record['urls']==urls,'Fetch the current park layers first')
+        with tempfile.TemporaryDirectory(dir=base) as tmp:
+            folder=Path(tmp)
+            for k in urls:
+                (folder/k).write_text(record['files'][k])
+                need(b['digest'](folder/k)==record['hashes'][k],'Park cache changed')
+            need(json.loads(json.dumps(b['build'](d)))==read(d/'review.json'),'Source replay failed')
+            result=run(d,folder)
+            b['verify_inputs'](info)
+            result.update(snapshot=d.name,checked_utc=b['now'](),park_hashes=record['hashes'],
+                          park_retrieved_utc=record['utc'],version=b['digest'](Path(__file__)))
+            b['write'](base/'boundary-review.json',result)
+            print('BOUNDARY REVIEW PASS | SCREENING BLOCKED',json.dumps(result['summary'],sort_keys=True))
+
+if __name__=='__main__':
+    main()
