@@ -1,0 +1,11 @@
+#!/bin/bash
+# 2026-12-24. No live data import. Use only from this release's repository root.
+set -euo pipefail
+umask 077
+cd "$(dirname "$0")/.."
+unset AHP_PGBIN
+/usr/bin/python3 -IB bin/setup start
+/usr/bin/python3 -IB bin/storage drill "$HOME/ahp/current"
+/usr/bin/python3 -IB bin/storage prepare
+/usr/bin/python3 -IB bin/setup status
+echo 'PREIMPORT PASS | restore verified | existing data not imported'
