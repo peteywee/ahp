@@ -1,0 +1,10 @@
+[Unit]
+Description=Check AHP public evidence weekly
+
+[Timer]
+OnCalendar=Sun *-*-* 06:00:00 America/Chicago
+Persistent=true
+RandomizedDelaySec=5min
+
+[Install]
+WantedBy=timers.target

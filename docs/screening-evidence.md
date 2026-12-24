@@ -10,7 +10,7 @@ The ordinance addresses permanent and temporary residence for the defined habitu
 
 ## Candidate categories
 
-The City refers to zoning definitions. [UDC](https://www.arlingtontx.gov/files/assets/city/v/8/city-secretary/documents/city-code-of-ordinances/unified-development-code-chapter.pdf) use labels support this mapping. [26-019](https://www.arlingtontx.gov/files/assets/city/v/1/city-secretary/documents/city-code-of-ordinances/adopted-ordinances-not-yet-codified/unified-development-code-ord.-26-019.pdf) adds §12.8 for form-based zoning. The detailed leads below come from [historical City materials](https://arlingtontx.granicus.com/MetaViewer.php?clip_id=1581&meta_id=186224) and a [secondary transcription](https://corpuslaw.us/city/TX-ARLINGTON/ordinances/12.3-definitions-of-general-land-use-categories). Verify operative §§12.3.2–3 and the cross-reference with the City. No automatic classifications.
+The City refers to zoning definitions. [UDC](https://www.arlingtontx.gov/files/assets/city/v/8/city-secretary/documents/city-code-of-ordinances/unified-development-code-chapter.pdf) use labels support this mapping. [26-019](https://www.arlingtontx.gov/files/assets/city/v/1/city-secretary/documents/city-code-of-ordinances/adopted-ordinances-not-yet-codified/unified-development-code-ord.-26-019.pdf) adds §12.8 for form-based zoning. The published UDC was checked directly on PDF pages 497, 498 and 505 and cross-checked against [historical City materials](https://arlingtontx.granicus.com/MetaViewer.php?clip_id=1581&meta_id=186224) and a [secondary transcription](https://corpuslaw.us/city/TX-ARLINGTON/ordinances/12.3-definitions-of-general-land-use-categories). Verify operative §§12.3.2–3 and the cross-reference with the City. No automatic classifications.
 
 | Import label | §1.12 B category | Review evidence |
 |---|---|---|
@@ -71,3 +71,5 @@ All 98,601 housing records have links. Two have multiple links, for 98,603 total
 Lab evidence on a disposable copy included identical before and after sorted row counts and SHA-256 digests across 23 tables. SQL ran through standalone PostgreSQL, with its output replayed through the Python report. The host socket invocation still needs verification. Run the synthetic suite in sql/test_screening_geometry.sql and the Python suite with `/usr/bin/python3 -B -m unittest discover -s tests`.
 
 Prioritize conflicting parcel evidence, scope exceptions and proof of operation. Reconcile the historical inventory to dated agency lists and the official map before accepting premises. Neither a matching address nor a point inside a parcel proves use or extent. No nearest parcel substitutions, inferred coverage or residential distance calculations.
+
+[Automated source staging, results and controls](evidence-batch.md)
