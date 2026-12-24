@@ -50,3 +50,24 @@ Use the socket and port for the intended test cluster. No rule, measurement or r
 [City Secretary](https://www.arlingtontx.gov/Government/City-Government/City-Secretary)
 
 > Please provide the current official text of Miscellaneous Offenses §1.12, any adopted amendments awaiting codification, and the applicable zoning definitions for public park, public or private school and daycare center. Please include any existing interpretations identifying the controlling zoning edition or addressing playgrounds, preschool programs, home day care and adult-only centers. Electronic copies preferred. Please advise before incurring fees.
+
+## Facility reconciliation · 2026-12-24 CT
+
+Run `/usr/bin/python3 -IB bin/audit-facilities` from a checkout of this change on the original AHP Linux host. Requires the v0.6 files in ~/ahp/current, python3-gdal and the online, imported PG17 cluster. The audit is pinned to the unscreened baseline. It uses one read-only snapshot, does not start PostgreSQL and makes no network requests. The latest successful private review queue is replaced atomically at ~/.local/state/ahp-facility-audit/latest.json. A failure leaves the previous file in place. Check its UTC timestamp and command exit status. Keep this queue out of Git.
+
+Reproduced each historical source point, base parcel ID, other intersecting parcel ID and point relationship on a disposable imported copy. A base parcel means TaxParcelType 1 in this dataset. Other-only and no-intersection counts separate the cases lacking a base match. Outside points are included in the totals and retained for review.
+
+| Source label | Points | One base interior | Other only | No intersection | Outside city boundary |
+|---|---:|---:|---:|---:|---:|
+| Daycare | 194 | 38 | 0 | 156 | 1 |
+| School | 101 | 95 | 3 | 3 | 2 |
+| Park | 132 | 110 | 13 | 9 | 4 |
+| Total | 427 | 243 | 16 | 168 | 7 |
+
+Only daycare rows include a source address. An independent comparison to the original parcel ledger reproduced the SQL address join using case folding and trimming alone. Of 194, 112 have an address lead without a base point match, 8 agree, 20 conflict, 2 need scope or geometry review and 52 have no exact address match. No addresses or coordinates were corrected. All 194 lack operation IDs and 92 have home-care labels. These flags overlap the address groups.
+
+All 98,601 housing records have links. Two have multiple links, for 98,603 total. None have confirmed complete footprints. No facility premises or coverage evidence has been approved.
+
+Lab evidence on a disposable copy included identical before and after sorted row counts and SHA-256 digests across 23 tables. SQL ran through standalone PostgreSQL, with its output replayed through the Python report. The host socket invocation still needs verification. Run the synthetic suite in sql/test_screening_geometry.sql and the Python suite with `/usr/bin/python3 -B -m unittest discover -s tests`.
+
+Prioritize conflicting parcel evidence, scope exceptions and proof of operation. Reconcile the historical inventory to dated agency lists and the official map before accepting premises. Neither a matching address nor a point inside a parcel proves use or extent. No nearest parcel substitutions, inferred coverage or residential distance calculations.
