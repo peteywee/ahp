@@ -44,3 +44,7 @@ Keep original data, maps, archives, local receipts and personal information outs
 ## First import
 
 [One-time guarded import](docs/first-import.md) is an explicit maintenance command. It handles either the initial 16-table host or the upgraded empty 23-table host. It includes the pre-import checks. The hourly timer remains a disposable rehearsal only. After a permanent load, do not run the empty-host upgrade again.
+
+## After import · 2026-12-24
+
+[Enable daily backups and restore checks](docs/backups.md) separately on the Linux host. [The site plan](docs/frontend-plan.md) records future interface requirements. Screening and site deployment remain pending.

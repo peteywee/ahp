@@ -1,0 +1,42 @@
+#!/bin/bash
+# Install only the pinned backup components. Last updated 2026-12-24.
+set -euo pipefail
+umask 077
+sha=${1:?Provide the reviewed full commit SHA}
+[[ "$sha" =~ ^[0-9a-f]{40}$ && $(git rev-parse --verify "$sha^{commit}") == "$sha" ]]
+systemctl --user show-environment >/dev/null
+base="$HOME/.local/share/ahp-backup"
+release="$base/$sha"
+command="$HOME/.local/bin/ahp-backup"
+units="$HOME/.config/systemd/user"
+mkdir -p "$base" "$HOME/.local/bin" "$units"
+files=(bin/backup bin/storage docs/lab-test.json docs/storage-drill.json systemd/ahp-backup.{timer,service})
+if [[ ! -d "$release" ]]; then
+    temp=$(mktemp -d "$base/install-XXXXXXXX")
+    git archive "$sha" "${files[@]}" | tar -x -C "$temp"
+    mv -T "$temp" "$release"
+fi
+for file in "${files[@]}"; do
+    [[ $(git hash-object --no-filters "$release/$file") == $(git rev-parse "$sha:$file") ]] || exit 1
+done
+if [[ -L "$command" && $(readlink "$command") == "$base/"* ]]; then
+    ln -sfnT "$release/bin/backup" "$command"
+elif [[ -e "$command" || -L "$command" ]]; then
+    echo "Existing file left unchanged: $command" >&2
+    exit 1
+else
+    ln -s "$release/bin/backup" "$command"
+fi
+for unit in ahp-backup.service ahp-backup.timer; do
+    if [[ -e "$units/$unit" || -L "$units/$unit" ]]; then
+        cmp -s "$release/systemd/$unit" "$units/$unit" || { echo "Existing $unit differs" >&2; exit 1; }
+    else
+        install -m 600 "$release/systemd/$unit" "$units/$unit"
+    fi
+done
+systemctl --user daemon-reload
+systemctl --user enable --now ahp-backup.timer
+systemctl --user start ahp-backup.service || { "$command" status; exit 1; }
+systemctl --user is-active ahp-backup.timer
+systemctl --user list-timers ahp-backup.timer --no-pager
+"$command" status
