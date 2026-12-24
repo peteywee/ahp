@@ -58,17 +58,22 @@ class EvidenceRecovery(unittest.TestCase):
         import json, zipfile
         tmp=tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        self.src=Path(tmp.name)/'current'
-        self.src.mkdir()
+        self.src=Path(tmp.name)/'ahp/current'
+        self.src.mkdir(parents=True)
         auto=runpy.run_path(str(b['ROOT']/'bin/auto'))
         archive=self.src.parent/auto['ARCHIVE_NAME']
         self.names=['source_inputs/screening/legal/'+k for k in b['LEGAL']]
         self.names.append('out/screening/facility-parcel-candidates.csv')
+        page='city_parcels_page_00000.json'
+        index='source_inputs/housing/city_parcels_reconciliation.json'
+        self.names.extend(['data/facilities.json','data/arlington-boundary.geojson',
+                           'out/housing/source-record-dispositions.csv',index,'source_inputs/housing/'+page])
         entries=[]
         with zipfile.ZipFile(archive,'w') as z:
             for name in self.names+['out/unrelated.csv']:
-                z.writestr(auto['PREFIX']+name,name)
-                entries.append(dict(path=name,sha256=b['hashlib'].sha256(name.encode()).hexdigest()))
+                data=json.dumps({'pages':[{'path':page}]}) if name==index else name
+                z.writestr(auto['PREFIX']+name,data)
+                entries.append(dict(path=name,sha256=b['hashlib'].sha256(data.encode()).hexdigest()))
         manifest=self.src/'MANIFEST.json'
         manifest.write_text(json.dumps(dict(files=entries)))
         auto.update(SOURCE=self.src,PIN=b['digest'](manifest),ARCHIVE_SHA=b['digest'](archive))
@@ -76,13 +81,13 @@ class EvidenceRecovery(unittest.TestCase):
         self.run_local=b['local_inputs']
         for ctx in (patch.dict(self.run_local.__globals__,SOURCE=self.src),
                     patch.object(runpy,'run_path',return_value=auto),
-                    patch.object(Path,'home',return_value=self.src.parent)):
+                    patch.object(Path,'home',return_value=self.src.parent.parent)):
             ctx.start()
             self.addCleanup(ctx.stop)
         self.archive=archive
 
     def test_only_missing_then_no_archive_needed(self):
-        self.assertEqual(self.run_local(True),4)
+        self.assertEqual(self.run_local(True),9)
         self.archive.unlink()
         self.assertEqual(self.run_local(True),0)
         self.assertFalse((self.src/'out/unrelated.csv').exists())
@@ -99,10 +104,10 @@ class EvidenceRecovery(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,'left untouched'):
             self.run_local(True)
         self.assertEqual(p.read_text(),'edited')
-        self.assertFalse((self.src/'source_inputs').exists())
+        self.assertEqual([p for p in self.src.rglob('*') if p.is_file() and p.name!='MANIFEST.json'],[p])
 
     def test_link_rejected(self):
         (self.src/'out').symlink_to(self.src.parent)
-        with self.assertRaisesRegex(ValueError,'Unexpected evidence link'):
+        with self.assertRaisesRegex(ValueError,'Unsafe evidence directory'):
             self.run_local(True)
         self.assertFalse((self.src/'source_inputs').exists())

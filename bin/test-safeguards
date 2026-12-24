@@ -93,6 +93,45 @@ def database():
         need(mutation_detected(rc,log),
              f'SQL mutation inconclusive rc={rc}: '+log[-900:])
         print('DETECTED missing screening uncertainty guard')
+def integration():
+    import fcntl
+    with tempfile.TemporaryDirectory() as tmp:
+        home=Path(tmp)
+        env=dict(HOME=tmp,PATH='/usr/bin:/bin',TMPDIR=tmp,PROJ_NETWORK='OFF')
+        code="""import sys, unittest
+suite=unittest.defaultTestLoader.discover(sys.argv[1])
+result=unittest.TextTestRunner().run(suite)
+if not result.wasSuccessful() or result.skipped or result.testsRun<56:
+    sys.exit('Incomplete repository tests')
+print('PASS repository discovery',result.testsRun,'tests, zero skipped')
+"""
+        subprocess.run([PY,'-IB','-c',code,str(ROOT/'tests')],env=env,cwd=tmp,timeout=12,check=True)
+        base=home/'.local/state/ahp-evidence'
+        for folder in (base,base/'documents',base/'tracking'):
+            folder.mkdir(parents=True,mode=0o700,exist_ok=True)
+        for folder,script,action in [(base,'evidence-batch','verify'),(base/'tracking','track','scan')]:
+            with (folder/'lock').open('a') as held:
+                fcntl.flock(held,fcntl.LOCK_EX|fcntl.LOCK_NB)
+                rc,log=run(ROOT,script,home,[action])
+                need(rc==1 and 'BlockingIOError' in log and 'fcntl.flock' in log,log[-500:])
+        need(not (base/'tracking/cases.sqlite').exists() and not (base/'latest.json').exists(),
+             'Unexpected state during lock contention')
+        print('PASS evidence and tracker contention, no ledger or snapshot published')
+
+def screening():
+    with tempfile.TemporaryDirectory(dir='/tmp') as tmp:
+        os.environ['HOME']=tmp
+        os.environ.pop('AHP_PGBIN',None)
+        s=runpy.run_path(str(ROOT/'bin/storage'))
+        data=Path(tmp)/'synthetic'
+        s['run']('initdb','-D',data,'--auth-local=peer','--auth-host=reject','--locale=C.UTF-8','-E','UTF8')
+        s['sql'](data,'postgres','CREATE EXTENSION postgis;')
+        for name,marker in [('test_evidence_gates','PASS 17 synthetic evidence checks'),
+                            ('test_screening_geometry','PASS 7 separations, containment and 7 topology checks')]:
+            log=s['sql'](data,'postgres',(ROOT/'sql'/(name+'.sql')).read_text())
+            need('NOTICE:  '+marker in log,'Missing SQL result '+name)
+            print(marker)
+
 def physical():
     with tempfile.TemporaryDirectory(dir='/tmp') as tmp:
         home=Path(tmp)
@@ -113,4 +152,4 @@ def physical():
         need(not (home/'rejected').exists(),'Unexpected restore target')
         print('PASS disposable PG17 physical restore and corruption rejection')
 if __name__=='__main__':
-    {'offline':offline,'database':database,'physical':physical}[sys.argv[1]]()
+    {'integration':integration,'screening':screening,'offline':offline,'database':database,'physical':physical}[sys.argv[1]]()

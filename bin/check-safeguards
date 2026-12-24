@@ -6,10 +6,10 @@ rev=${1:?full tested commit}
 [[ "$rev" =~ ^[0-9a-f]{40}$ && "$(git rev-parse "$rev^{commit}")" == "$rev" ]]
 tmp=$(mktemp -d /tmp/ahp-guards-XXXXXXXX)
 trap 'rm -rf -- "$tmp"' EXIT
-timeout 20s git archive "$rev" bin docs sql | tar -x -C "$tmp"
+timeout 20s git archive "$rev" bin docs sql tests | tar -x -C "$tmp"
 printf 'CHECKING %s\n' "$rev"
 status=0
-for lane in offline tracker database physical; do
+for lane in integration offline tracker database physical screening; do
     echo "=== $lane ==="
     if [[ $lane == tracker ]]; then
         timeout 25s /usr/bin/python3 -IB "$tmp/bin/test-tracker" "$rev" || status=1
@@ -25,5 +25,9 @@ check=runpy.run_path(str(Path(sys.argv[1])/'bin/evidence-batch'))['local_inputs'
 if check(False)!=0:raise SystemExit('Unexpected input recovery')
 print('DEPENDENCY AUDIT PASS')
 PY
+if ((status==0)); then
+    echo "=== full disposable rehearsal and restore ==="
+    /usr/bin/python3 -IB "$tmp/bin/test-full-restore" || status=1
+fi
 if ((status)); then echo 'SAFEGUARDS INCOMPLETE' >&2; exit 1; fi
 echo "SAFEGUARDS PASS $rev"
