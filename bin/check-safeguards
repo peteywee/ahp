@@ -9,6 +9,7 @@ trap 'rm -rf -- "$tmp"' EXIT
 timeout 20s git archive "$rev" bin docs sql tests | tar -x -C "$tmp"
 printf 'CHECKING %s\n' "$rev"
 status=0
+timeout 25s /usr/bin/python3 -IB "$tmp/bin/test-tracker-backup" || status=1
 for lane in integration imports offline tracker database physical screening; do
     echo "=== $lane ==="
     if [[ $lane == tracker ]]; then
@@ -17,6 +18,11 @@ for lane in integration imports offline tracker database physical screening; do
         timeout 25s /usr/bin/python3 -IB "$tmp/bin/test-safeguards" "$lane" || status=1
     fi
 done
+if [[ ${2:-} == --synthetic ]]; then
+    if ((status)); then echo "SYNTHETIC CHECKS INCOMPLETE" >&2; exit 1; fi
+    echo "SYNTHETIC CHECKS PASS $rev"
+    exit 0
+fi
 echo "=== read-only inputs ==="
 timeout 25s /usr/bin/python3 -IB - "$tmp" <<'PY' || status=1
 from pathlib import Path

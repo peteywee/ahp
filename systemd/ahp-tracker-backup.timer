@@ -1,0 +1,10 @@
+[Unit]
+Description=Daily private AHP register backup
+
+[Timer]
+OnCalendar=*-*-* 04:30:00 America/Chicago
+Persistent=true
+AccuracySec=1min
+
+[Install]
+WantedBy=timers.target

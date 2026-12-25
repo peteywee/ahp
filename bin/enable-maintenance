@@ -1,0 +1,56 @@
+#!/bin/bash
+# 2026-12-24. Install only the two user services and timers after local checks.
+set -euo pipefail
+umask 077
+export GIT_NO_REPLACE_OBJECTS=1 GIT_TERMINAL_PROMPT=0
+rev=${1:?Expected full commit}
+[[ $EUID != 0 && $rev =~ ^[0-9a-f]{40}$ && $(git rev-parse "$rev^{commit}") == "$rev" ]]
+[[ "$(git rev-parse --show-toplevel)" == "$HOME/ahp/repo" ]]
+cd "$HOME/ahp/repo"
+base="$HOME/.local/share/ahp-maintenance"
+units="$HOME/.config/systemd/user"
+[[ "$(realpath -m "$base")" == "$base" && "$(realpath -m "$units")" == "$units" ]]
+mkdir -p "$base" "$units"
+exec 9>"$base/install.lock"
+flock -n 9
+files=(systemd/ahp-{adversarial,tracker-backup}.{service,timer})
+target="$base/$rev"
+if [[ ! -e $target && ! -L $target ]]; then
+    tmp=$(mktemp -d "$base/install-XXXXXXXX")
+    trap 'rm -rf -- "$tmp"' EXIT
+    git archive "$rev" bin/tracker-backup bin/weekly-guards "${files[@]}" | tar -x -C "$tmp"
+    mv -T "$tmp" "$target"
+    trap - EXIT
+fi
+for f in bin/tracker-backup bin/weekly-guards "${files[@]}"; do
+    [[ $(realpath "$target/$f") == "$target/$f" && $(git hash-object --no-filters "$target/$f") == "$(git rev-parse "$rev:$f")" ]]
+done
+if [[ -e $base/current || -L $base/current ]]; then
+    [[ -L $base/current && $(readlink "$base/current") == "$base/"* ]]
+fi
+for f in "${files[@]}"; do
+    dest="$units/${f##*/}"
+    if [[ -e $dest || -L $dest ]]; then
+        [[ ! -L $dest ]] && cmp -s "$target/$f" "$dest" || { echo "Conflicting unit $dest"; exit 1; }
+    fi
+done
+systemctl --user show-environment >/dev/null
+systemd-analyze --user verify "$target"/systemd/*
+bash "$target/bin/weekly-guards"
+for mode in run verify; do
+    timeout 25s /usr/bin/python3 -IB "$target/bin/tracker-backup" "$mode"
+done
+for f in "${files[@]}"; do
+    dest="$units/${f##*/}"
+    if [[ ! -e $dest ]]; then install -m 600 "$target/$f" "$dest"; fi
+done
+ln -sfnT "$target" "$base/current"
+systemctl --user daemon-reload
+timers=(ahp-tracker-backup.timer ahp-adversarial.timer)
+systemctl --user enable --now "${timers[@]}"
+for t in "${timers[@]}"; do
+    systemctl --user is-enabled "$t"
+    systemctl --user is-active "$t"
+done
+systemctl --user list-timers "${timers[@]}" --no-pager
+echo "MAINTENANCE ENABLED $rev"

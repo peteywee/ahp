@@ -1,0 +1,16 @@
+[Unit]
+Description=Restore-test and rotate one local AHP register backup
+After=ahp-track.service ahp-replies.service
+StartLimitIntervalSec=1h
+StartLimitBurst=3
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -IB %h/.local/share/ahp-maintenance/current/bin/tracker-backup run
+UMask=0077
+Nice=10
+NoNewPrivileges=yes
+RestrictAddressFamilies=AF_UNIX
+TimeoutStartSec=25s
+Restart=on-failure
+RestartSec=5min

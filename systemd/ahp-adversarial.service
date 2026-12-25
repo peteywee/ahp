@@ -1,0 +1,13 @@
+[Unit]
+Description=Run pinned AHP synthetic recovery and mutation checks
+After=ahp-tracker-backup.service ahp-backup.service ahp-check.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/ahp/repo
+ExecStart=/bin/bash %h/.local/share/ahp-maintenance/current/bin/weekly-guards
+UMask=0077
+NoNewPrivileges=yes
+RestrictAddressFamilies=AF_UNIX
+Nice=10
+TimeoutStartSec=4min

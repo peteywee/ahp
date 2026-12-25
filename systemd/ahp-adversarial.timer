@@ -1,0 +1,10 @@
+[Unit]
+Description=Weekly synthetic AHP safeguards
+
+[Timer]
+OnCalendar=Sat *-*-* 05:15:00 America/Chicago
+Persistent=true
+AccuracySec=1min
+
+[Install]
+WantedBy=timers.target
