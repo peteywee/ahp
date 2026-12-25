@@ -1,0 +1,8 @@
+#!/bin/bash
+set -euo pipefail
+umask 077
+base=$(dirname "$(dirname "$(realpath "${BASH_SOURCE[0]}")")")
+rev=${base##*/}
+[[ $rev =~ ^[0-9a-f]{40}$ ]]
+export GIT_NO_REPLACE_OBJECTS=1 GIT_TERMINAL_PROMPT=0
+git show "$rev:bin/check-safeguards" | bash -s -- "$rev" --synthetic

@@ -46,7 +46,13 @@ ARCHIVE_SHA = '0da1539cb119997aee0c07d7de9eae8b29cc1d56f1602f7c4cdf6856f9b5c2d5'
 ARCHIVE_NAME = 'arlington-public-data-v0.6.0-2026-12-23.zip'
 PREFIX = 'arlington-public-data-v0.6.0/'
 
+def source_guard():
+    require(SOURCE==Path.home()/'ahp/current' and SOURCE.is_dir() and not SOURCE.is_symlink()
+            and not SOURCE.parent.is_symlink(),'Linked or missing source root')
+
 def inspect_inputs():
+    source_guard()
+    require(not (SOURCE/'MANIFEST.json').is_symlink(),'Linked manifest')
     manifest = SOURCE/'MANIFEST.json'
     require(digest(manifest) == PIN, 'Unrecognized source manifest')
     missing = {}
@@ -65,6 +71,12 @@ def inspect_inputs():
     return missing
 
 def restore(missing):
+    source_guard()
+    for name in missing:
+        rel=Path(name)
+        require(not rel.is_absolute() and '..' not in rel.parts and rel.as_posix()==name
+                and name not in ('','.','..'),'Unsafe restore name')
+        require(not any((SOURCE/q).is_symlink() for q in [rel,*rel.parents]),'Linked restore path')
     paths = [Path.home()/'projects/arlington-public-data-v0.2.0'/ARCHIVE_NAME,
              Path.home()/'projects'/ARCHIVE_NAME, SOURCE.parent/ARCHIVE_NAME]
     archive = next((p for p in paths if p.is_file() and digest(p)==ARCHIVE_SHA),None)
@@ -78,7 +90,9 @@ def restore(missing):
                 shutil.copyfileobj(src,dest)
             require(digest(stage)==expected,'Archive member mismatch: '+name)
         for name,expected in missing.items():
+            source_guard()
             path=SOURCE/name
+            require(not any((SOURCE/q).is_symlink() for q in Path(name).parents),'Linked restore path')
             path.parent.mkdir(parents=True,exist_ok=True)
             require(path.resolve()==SOURCE.resolve()/name,'Unexpected restore path: '+name)
             os.link(Path(tmp)/name,path)  # atomic, refuses replacement

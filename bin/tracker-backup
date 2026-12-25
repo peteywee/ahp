@@ -1,0 +1,125 @@
+#!/usr/bin/python3
+"""2026-12-24. One local, restore-tested register snapshot. Never overwrite live data."""
+import argparse, contextlib, datetime, fcntl, hashlib, json, os, re, shutil
+import sqlite3, stat, tempfile, zipfile
+from pathlib import Path
+STATE=Path.home()/'.local/state'
+LIVE=STATE/'ahp-evidence/tracking'
+STORE=STATE/'ahp-tracker-backup'
+FIXED={'cases.sqlite','audit.json','cost-review.json'}
+CODE=r'AHP-[0-9A-F]{16}'
+def need(ok,msg):
+    if not ok:raise RuntimeError(msg)
+def regular(p):
+    st=p.lstat()
+    need(stat.S_ISREG(st.st_mode) and st.st_uid==os.getuid() and st.st_nlink==1,'Unsafe file')
+def digest(p):
+    regular(p)
+    with p.open('rb') as f:return hashlib.file_digest(f,'sha256').hexdigest()
+def allowed(name):
+    return name in FIXED or re.fullmatch('prepared/'+CODE+r'\.(eml|txt)',name) or re.fullmatch(r'inbox/[^/\\]+\.eml',name)
+def inventory(folder):
+    need(folder.resolve()==folder and folder.is_dir(),'Unexpected directory')
+    files={}
+    for p in folder.iterdir():
+        if p.name=='lock':regular(p)
+        elif p.name in ('prepared','inbox'):
+            need(not p.is_symlink() and p.is_dir(),'Unsafe directory')
+            for f in p.iterdir():
+                name=str(f.relative_to(folder))
+                need(allowed(name),'Unexpected tracker file')
+                files[name]=digest(f)
+        else:
+            need(p.name in FIXED,'Unexpected file or unfinished SQLite transaction')
+            files[p.name]=digest(p)
+    need(FIXED<=files.keys() and all((folder/k).is_dir() for k in ('prepared','inbox')),'Incomplete tracker')
+    return files
+def inspect(folder):
+    files=inventory(folder)
+    with contextlib.closing(sqlite3.connect((folder/'cases.sqlite').as_uri()+'?mode=ro&immutable=1',uri=True)) as db:
+        db.execute('PRAGMA trusted_schema=OFF')
+        need(db.execute('PRAGMA integrity_check').fetchall()==[('ok',)],'Ledger integrity')
+        tables={a for a, in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        need({'events','reserved','cases'}<=tables,'Missing register table')
+        if 'pending_copy' in tables:
+            need(not db.execute('SELECT 1 FROM pending_copy').fetchone(),'Pending write, recover tracker first')
+        rows={k:set(db.execute('SELECT * FROM '+k)) for k in ('events','reserved','cases')}
+    cases={c:h for c,stamp,h in rows['cases']}
+    drafts=json.loads((folder/'audit.json').read_bytes())['drafts']
+    need(len(drafts)==len({d['code'] for d in drafts})>0,'Invalid audit')
+    plan=json.loads((folder/'cost-review.json').read_bytes())
+    need(plan['fee_authorized_cents']==0 and plan['transmission_enabled'] is False,'Unsafe cost review')
+    need(cases and all(re.fullmatch(CODE,c) for c in cases),'Bad case IDs')
+    need(all(c in cases for _,c,_,_ in rows['events']) and {c for _,c in rows['reserved']}==set(cases),'Unlinked history')
+    for d in drafts:
+        need(d['code'] in cases and d['items']==len(d['keys']) and
+             {k for k,c in rows['reserved'] if c==d['code']}==set(d['keys']),'Unreconciled audit')
+    copies={k:v for k,v in files.items() if k.startswith('prepared/')}
+    need(len(copies)==len(cases) and {Path(k).stem:v for k,v in copies.items()}==cases,'Prepared copy mismatch')
+    return files,rows
+def unpack(archive,dest):
+    regular(archive)
+    with zipfile.ZipFile(archive) as z:
+        names=z.namelist()
+        need(len(names)==len(set(names)) and 'manifest.json' in names,'Duplicate or missing ZIP entry')
+        manifest=json.loads(z.read('manifest.json'))
+        files=manifest['files']
+        need(manifest['format']=='ahp-tracker-1' and set(names)==set(files)|{'manifest.json'}
+             and all(allowed(k) for k in files),'Invalid backup inventory')
+        for sub in ('prepared','inbox'):(dest/sub).mkdir(mode=0o700)
+        for k in files:
+            with z.open(k) as src,(dest/k).open('xb') as out:shutil.copyfileobj(src,out)
+    result=inspect(dest)
+    need(result[0]==files,'Restore hash mismatch')
+    return result
+def verify(archive):
+    with tempfile.TemporaryDirectory(dir=archive.parent) as scratch:
+        return unpack(archive,Path(scratch))
+def capture(live,archive):
+    need(live.resolve()==live and live.is_dir(),'Missing or linked register')
+    regular(live/'lock')
+    with (live/'lock').open('rb') as lock:
+        fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        files,rows=inspect(live)
+        if os.path.lexists(archive):
+            old,history=verify(archive)
+            need(all(history[k]<=rows[k] for k in history),'History regression')
+            need(all(files.get(k)==v for k,v in old.items() if '/' in k),'Missing or changed prior correspondence')
+            if old==files:return files,rows
+        with tempfile.TemporaryDirectory(dir=archive.parent) as stage:
+            candidate=Path(stage)/'new.zip'
+            with zipfile.ZipFile(candidate,'x',compression=zipfile.ZIP_DEFLATED) as z:
+                for name in sorted(files):z.write(live/name,name)
+                z.writestr('manifest.json',json.dumps(dict(format='ahp-tracker-1',files=files,
+                    created_utc=datetime.datetime.now(datetime.timezone.utc).isoformat())))
+            with candidate.open('rb') as f:os.fsync(f.fileno())
+            need(verify(candidate)==(files,rows),'Restored register differs')
+            need(inventory(live)==files,'Register changed while copying')
+            os.replace(candidate,archive)
+            fd=os.open(archive.parent,os.O_RDONLY|os.O_DIRECTORY)
+            try:os.fsync(fd)
+            finally:os.close(fd)
+        return files,rows
+def main():
+    os.umask(0o077)
+    parser=argparse.ArgumentParser()
+    parser.add_argument('action',choices=['run','verify','restore-copy'])
+    args=parser.parse_args()
+    need(STORE.resolve()==STORE,'Linked storage')
+    STORE.mkdir(mode=0o700,exist_ok=True)
+    need(STORE.stat().st_uid==os.getuid() and not STORE.stat().st_mode&0o077,'Private store required')
+    archive=STORE/'current.zip'
+    with os.fdopen(os.open(STORE/'lock',os.O_CREAT|os.O_RDWR|os.O_NOFOLLOW,0o600),'r+') as handle:
+        fcntl.flock(handle,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        if args.action=='run':result=capture(LIVE,archive)
+        elif args.action=='verify':result=verify(archive)
+        else:
+            dest=Path(tempfile.mkdtemp(dir=STORE,prefix='review-'))
+            try:result=unpack(archive,dest)
+            except BaseException:
+                shutil.rmtree(dest)
+                raise
+            print('PRIVATE RESTORED COPY',dest)
+        files,rows=result
+        print('TRACKER RESTORE PASS',len(rows['cases']),'cases',len(rows['events']),'events',len(files),'files')
+if __name__=='__main__':main()

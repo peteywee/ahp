@@ -1,0 +1,205 @@
+#!/usr/bin/python3
+"""2026-12-24. Offline records drafts. Never sends requests or writes to the database."""
+import collections, fcntl, hashlib, json, os, re, runpy, tempfile, time, zipfile
+from pathlib import Path
+
+ROOT=Path(__file__).resolve().parents[1]
+m=runpy.run_path(str(ROOT/'bin/documents'))
+base,out,need,read,b=[m[k] for k in ('base','out','need','read','b')]
+routes=read(ROOT/'docs/request-routes.json')
+city='https://www.arlingtontx.gov/Government/Records'
+hhsc='https://fhb.hhs.texas.gov/handbooks/child-care-regulation-handbook/8100-information-general-release'
+clerk='https://tarrant.tx.publicsearch.us/'
+
+def verify(r):
+    doc=read(out/'review.json')
+    q=m['queues'](r)
+    need(doc['snapshot']==r['snapshot'] and doc['queues']==q and
+         doc['catalog_sha256']==b['digest'](ROOT/'docs/retrieval.json'),'Stale or changed queues')
+    need(set(doc['files'])==set(m['catalog']),'Catalog mismatch')
+    for key,item in m['catalog'].items():
+        saved=doc['files'][key]
+        if not item['sha256'] and saved['status']=='UNAVAILABLE_OR_CHANGED':
+            continue
+        p=out/(key+'.pdf')
+        need(p.is_file() and not p.is_symlink() and saved['url']==item['url'] and
+             saved['sha256']==m['validate'](p.read_bytes(),item['sha256']) and
+             saved==read(out/(key+'.json')),'Document drift '+key)
+    labels,idx=m['inbox'](q)
+    need(idx==doc['inbox'] and labels==doc['allowed_labels'],'Inbox needs document review')
+    return q,{Path(x).stem for x in idx}
+
+def land(q):
+    grouped=collections.defaultdict(list)
+    manual={}
+    for k,ids in q['county'].items():
+        if k.startswith('manual/'):
+            manual[k]=ids
+        else:
+            grouped[k].extend('county row '+i for i in ids)
+    for name,p in q['parks'].items():
+        for ref in p['references']:
+            x=ref['lookup']
+            need(re.fullmatch(r'D[0-9]{9}|[0-9]+/[0-9]+',x),'Invalid recorded reference')
+            key=('instrument/' if x.startswith('D') else 'volume/')+x
+            grouped[key].append(f"{name} | {ref['document']} p. {ref['page']} | {p['status']}")
+    return dict(sorted(grouped.items())),manual
+
+def clean(value):
+    need(isinstance(value,str) and value.strip() and not any(ord(x)<32 for x in value),'Unsafe identifier')
+    return value
+
+def assemble(r,q,held,d):
+    packets={}
+    index=[]
+    counts=collections.Counter()
+    holds={}
+    def add(kind,owner,route,body,rows):
+        if not rows:
+            return
+        slug=re.sub('[^a-z0-9]+','-',owner.lower()).strip('-')
+        path=f'drafts/{kind}-{slug}.txt'
+        need(path not in packets,'Duplicate draft')
+        index.append(dict(path=path,recipient=owner,route=route,items=len(rows),
+                          status='REVIEW_ROUTE' if not route else 'UNSENT'))
+        packets[path]=(f'Subject: {kind.title()} records for Arlington, Texas\n\n'
+          'Please provide existing, publicly releasable records in electronic form. '+body+
+          '\n\nPlease omit personal information, internal layouts and security details. '
+          'If the same record covers several entries, a single copy is sufficient. '
+          'Links to public copies are welcome. Please provide an estimate and await written approval before incurring any charges.\n\n'
+          +'\n'.join(rows)+'\n\nThank you.\n')
+    refs,manual=land(q)
+    lookups=[key for key in refs if key.replace('/','-') not in held]
+    packets['local/deed-search.txt']=clerk+'\nOne lookup per recording reference. Check document type and all exhibits.\n'+'\n'.join(lookups)+'\n'
+    packets['local/deed-origins.json']=refs
+    packets['local/manual.json']={key:[r['records']['county'][i] for i in ids] for key,ids in manual.items()}
+    counts.update(deed_keys=len(refs),deed_remaining=len(lookups),manual=len(manual))
+    accounts=sorted({clean(v['ACCOUNT']) for group in packets['local/manual.json'].values() for v in group})
+    need(all(re.fullmatch('[0-9]{8}',k) for k in accounts),'Check county identifier format')
+    add('land','Tarrant County GIS','https://www.tarrantcountytx.gov/content/main/en/county/website-use/public-information-act.html',
+        'Please provide existing parcel index records held by the county showing recording instrument '
+        'numbers or deed volume and page for the appraisal accounts listed below. Only the account '
+        'and recording reference fields are requested. Please exclude owner names, residential '
+        'addresses and financial information. No title search or new analysis is requested.',accounts)
+    counts['account_requests']=len(accounts)
+    parkrows=[]
+    for key,v in sorted(r['parks'].items(),key=lambda x:x[1]['key']):
+        name=clean(v['key'])
+        info=q['parks'][name]
+        if info['inbox_label'] in held:
+            holds['park/'+key]='INBOX_REVIEW'
+            continue
+        parkrows.append(clean(v['acquisition_index']['Name1'])+' | Cartegraph '+name)
+    add('parks','City of Arlington',city,
+        'For these park keys, please provide the acquisition or dedication index with recording numbers, '
+        'and available executed exterior boundary exhibits, easements and amendments. '
+        'Please distinguish the former Helen Wessler property from the Roark exchange site, and include '
+        'the Bob Cooke acquisition records that clarify volume 4624 pages 866 and 869.',parkrows)
+    counts['parks']=len(parkrows)
+    schools=collections.defaultdict(list)
+    seen=set()
+    for oid,p,g in b['layer'](d,'city20'):
+        key=str(oid)
+        v=r['schools'][key]
+        ident=v['campus']
+        flags=set(v['flags'])
+        district=clean(p['DISTNAME'])
+        if ('schools-'+key in held or flags.intersection({'SCOPE_REVIEW','NAME_CHANGED','DIRECTORY_MISSING'})
+            or not ident or not routes.get(district)):
+            holds['schools/'+key]=[district,p['CAMPNAME'],ident,sorted(flags),'INBOX_REVIEW' if 'schools-'+key in held else 'CHECK_SITE_OR_CUSTODIAN']
+            continue
+        need(re.fullmatch('[0-9]{9}',ident) and ident not in seen,'Campus ID drift')
+        seen.add(ident)
+        schools[district].append(ident+' | '+clean(p['CAMPNAME']))
+    for district,items in sorted(schools.items()):
+        add('school',district,routes[district],
+            'For each listed TEA campus ID, please provide the latest publicly releasable exterior site '
+            'boundary exhibit or legal description, effective amendments and shared-use limits, if held. '
+            'Please exclude floor plans and student or staff records.',sorted(items))
+    for k in q['additional_tea_ids']:
+        holds['tea/'+k]='CHECK_JURISDICTION'
+    for k in q['private_school_ids']:
+        holds['private/'+k]=r['private'][k]['source']
+    counts.update(school_ids=len(seen),school_drafts=len(schools))
+    care={v['operation_id']:v for v in read(d/'care')}
+    batches=collections.defaultdict(list)
+    numbers=set()
+    for k,v in sorted(q['childcare'].items()):
+        num=clean(v['operation_number'])
+        need(num==care[k]['operation_number'] and num not in numbers,'HHSC number drift')
+        numbers.add(num)
+        if 'childcare-'+k in held:
+            holds['childcare/'+k]='INBOX_REVIEW'
+            continue
+        kind='centers' if care[k]['operation_type']=='Licensed Center' else 'home-status'
+        batches[kind].append((v['conditions']!='YES',num))
+    for kind,items in sorted(batches.items()):
+        text=('For the operation numbers below, please provide existing permit records defining the '
+              'licensed exterior premises, effective dates and any boundary amendments. '
+              'Please exclude internal layouts, rosters and inspection narratives.' if kind=='centers' else
+              'For the following home-based operations, please provide only releasable operation '
+              'classification, issuance status and effective dates. Exclude names, home addresses, '
+              'coordinates, site plans, household information and all child records.')
+        add('childcare-'+kind,'Texas HHSC',hhsc,text,[x[1] for x in sorted(items)])
+        counts[kind]=len(items)
+    counts['holds']=len(holds)
+    need(counts['school_ids']+sum(k.startswith('schools/') for k in holds)==len(q['schools']),'School gap')
+    need(counts['centers']+counts['home-status']+sum(k.startswith('childcare/') for k in holds)==len(q['childcare']),'Care gap')
+    need(counts['parks']+sum(k.startswith('park/') for k in holds)==len(q['parks']),'Park gap')
+    counts['drafts']=len(index)
+    packets['local/holds.json']=holds
+    packets['local/routing.json']=index
+    packets['README.txt']=('Private drafts only. Never send this ZIP. Check local/routing.json and review '
+        'each draft separately. Use the recipient’s current submission form and supply your own contact '
+        'information. HHSC contact: OpenRecordsRequest@hhsc.state.tx.us. County searches and all local/ '
+        'files stay private. Check prior submissions and responses before using any draft. '
+        'No document establishes screening eligibility here.\n')
+    return packets,dict(counts)
+
+def sha(data):
+    return hashlib.sha256(data).hexdigest()
+
+def publish(folder,packets,counts,snapshot):
+    path=folder/'request-drafts.zip'
+    need(not path.is_symlink(),'Linked draft archive')
+    data={k:(v if isinstance(v,str) else json.dumps(v,indent=2,sort_keys=True)).encode() for k,v in packets.items()}
+    hashes={k:sha(v) for k,v in data.items()}
+    if path.exists():
+        with zipfile.ZipFile(path) as z:
+            old=json.loads(z.read('manifest.json'))
+            need(old['format']=='ahp-requests-v1' and sorted(z.namelist())==sorted([*old['files'],'manifest.json'])
+                 and all(sha(z.read(k))==h for k,h in old['files'].items()),'Changed archive preserved')
+            if old['snapshot']==snapshot and old['files']==hashes and old['counts']==counts:
+                return 'UNCHANGED'
+    data['manifest.json']=json.dumps(dict(format='ahp-requests-v1',snapshot=snapshot,created_utc=b['now'](),
+        files=hashes,counts=counts,requests_sent=0,screening='BLOCKED'),indent=2).encode()
+    with tempfile.TemporaryDirectory(dir=folder) as temp:
+        tmp=Path(temp)/'drafts.zip'
+        with zipfile.ZipFile(tmp,'x',zipfile.ZIP_DEFLATED) as z:
+            for k,v in data.items():
+                z.writestr(k,v)
+        with zipfile.ZipFile(tmp) as z:
+            need(all(z.read(k)==v for k,v in data.items()),'Archive replay failed')
+        os.replace(tmp,path)
+    return 'UPDATED'
+
+def main():
+    os.umask(0o077)
+    m['private'](base)
+    m['private'](out)
+    with (base/'lock').open('a') as lock:
+        for attempt in range(2):
+            try:
+                fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if attempt: raise
+                time.sleep(1)
+        r=m['replay']()
+        q,held=verify(r)
+        packets,counts=assemble(r,q,held,base/r['snapshot'])
+        need(verify(r)==(q,held) and read(base/'latest.json')['snapshot']==r['snapshot'],'Inputs changed')
+        status=publish(out,packets,counts,r['snapshot'])
+        print('REQUEST BATCH',status,counts,'| SENT 0 | SCREENING BLOCKED')
+if __name__=='__main__':
+    main()

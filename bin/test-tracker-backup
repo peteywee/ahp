@@ -1,0 +1,95 @@
+#!/usr/bin/python3
+"""Offline recovery tests using a generated register only. 2026-12-24."""
+import errno,fcntl,json,os,runpy,sqlite3,tempfile,unittest,zipfile
+from pathlib import Path
+from unittest.mock import patch
+root=Path(__file__).resolve().parents[1]
+b=runpy.run_path(str(root/'bin/tracker-backup'))
+fixture=runpy.run_path(str(root/'tests/test_tracking.py'))
+t=fixture['t']
+
+class Snapshot(unittest.TestCase):
+    def setUp(self):
+        tmp=tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root=Path(tmp.name)
+        self.live=self.root/'tracking'
+        self.archive=self.root/'current.zip'
+        for name in ('prepared','inbox'):(self.live/name).mkdir(parents=True)
+        (self.live/'lock').touch()
+        self.message=self.live/'inbox/test.eml'
+        self.message.write_bytes(b'Subject: test\n\nfixture')
+        self.db=self.live/'cases.sqlite'
+        db=sqlite3.connect(self.db)
+        t['setup'](db)
+        drafts=t['check_all'](fixture['example']()[0])
+        for d in drafts:t['prepare'](db,d,self.live/'prepared')
+        t['response'](db,('Subject: '+drafts[0]['code']+'\n\nDeposit').encode())
+        (self.live/'audit.json').write_text(json.dumps(dict(drafts=[dict(d,items=len(d['keys'])) for d in drafts])))
+        (self.live/'cost-review.json').write_text(json.dumps(t['batch'](db,drafts)))
+        db.close()
+        self.original=self.capture()
+        self.before=self.archive.read_bytes()
+    def capture(self):
+        return b['capture'](self.live,self.archive)
+    def intact(self):
+        self.assertEqual(self.archive.read_bytes(),self.before)
+        self.assertEqual(b['verify'](self.archive),self.original)
+    def test_restore(self):
+        dest=self.root/'restore'
+        dest.mkdir()
+        self.assertEqual(b['unpack'](self.archive,dest),self.original)
+        self.assertEqual(b['inventory'](self.live),b['inventory'](dest))
+        self.assertEqual(len(self.original[1]['cases']),19)
+        self.assertEqual(len(self.original[1]['events']),1)
+    def test_one_backup(self):
+        self.capture()
+        self.intact()
+        (self.live/'inbox/new.eml').write_bytes(b'new')
+        self.assertEqual(self.capture(),b['verify'](self.archive))
+        self.assertEqual(set(self.root.iterdir()),{self.archive,self.live})
+    def test_missing_message(self):
+        self.message.unlink()
+        with self.assertRaisesRegex(RuntimeError,'prior correspondence'):self.capture()
+        self.intact()
+    def test_history_loss(self):
+        db=sqlite3.connect(self.db)
+        db.execute('delete from events')
+        db.commit()
+        db.close()
+        with self.assertRaisesRegex(RuntimeError,'History regression'):self.capture()
+        self.intact()
+    def test_pending(self):
+        (self.live/'cases.sqlite-wal').touch()
+        with self.assertRaisesRegex(RuntimeError,'unfinished'):self.capture()
+        self.intact()
+    def test_busy(self):
+        with (self.live/'lock').open() as f:
+            fcntl.flock(f,fcntl.LOCK_EX)
+            with self.assertRaises(BlockingIOError):self.capture()
+        self.intact()
+    def test_interrupted(self):
+        (self.live/'inbox/new.eml').touch()
+        for op in ('fsync','replace'):
+            with patch.object(os,op,side_effect=OSError(errno.ENOSPC,'disk full')),self.assertRaises(OSError):
+                self.capture()
+            self.intact()
+    def test_tamper(self):
+        next((self.live/'prepared').iterdir()).write_bytes(b'changed')
+        with self.assertRaisesRegex(RuntimeError,'Prepared copy'):self.capture()
+        self.intact()
+    def test_symlink(self):
+        (self.live/'inbox/link.eml').symlink_to(self.message)
+        with self.assertRaisesRegex(RuntimeError,'Unsafe file'):self.capture()
+        self.intact()
+    def test_traversal(self):
+        with zipfile.ZipFile(self.archive,'a') as z:z.writestr('../escape',b'bad')
+        with self.assertRaisesRegex(RuntimeError,'Invalid backup'):b['verify'](self.archive)
+        self.assertFalse((self.root/'escape').exists())
+    def test_corrupt(self):
+        self.archive.write_bytes(b'bad')
+        with self.assertRaises(zipfile.BadZipFile):self.capture()
+        self.assertEqual(self.archive.read_bytes(),b'bad')
+if __name__=='__main__':
+    os.umask(0o077)
+    unittest.main()

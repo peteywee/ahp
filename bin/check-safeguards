@@ -1,0 +1,39 @@
+#!/bin/bash
+# 2026-12-24. Run via git show from the repository. No installer or live database.
+set -euo pipefail
+umask 077
+rev=${1:?full tested commit}
+[[ "$rev" =~ ^[0-9a-f]{40}$ && "$(git rev-parse "$rev^{commit}")" == "$rev" ]]
+tmp=$(mktemp -d /tmp/ahp-guards-XXXXXXXX)
+trap 'rm -rf -- "$tmp"' EXIT
+timeout 20s git archive "$rev" bin docs sql tests | tar -x -C "$tmp"
+printf 'CHECKING %s\n' "$rev"
+status=0
+timeout 25s /usr/bin/python3 -IB "$tmp/bin/test-tracker-backup" || status=1
+for lane in integration imports offline tracker database physical screening; do
+    echo "=== $lane ==="
+    if [[ $lane == tracker ]]; then
+        timeout 25s /usr/bin/python3 -IB "$tmp/bin/test-tracker" "$rev" || status=1
+    else
+        timeout 25s /usr/bin/python3 -IB "$tmp/bin/test-safeguards" "$lane" || status=1
+    fi
+done
+if [[ ${2:-} == --synthetic ]]; then
+    if ((status)); then echo "SYNTHETIC CHECKS INCOMPLETE" >&2; exit 1; fi
+    echo "SYNTHETIC CHECKS PASS $rev"
+    exit 0
+fi
+echo "=== read-only inputs ==="
+timeout 25s /usr/bin/python3 -IB - "$tmp" <<'PY' || status=1
+from pathlib import Path
+import sys,runpy
+check=runpy.run_path(str(Path(sys.argv[1])/'bin/evidence-batch'))['local_inputs']
+if check(False)!=0:raise SystemExit('Unexpected input recovery')
+print('DEPENDENCY AUDIT PASS')
+PY
+if ((status==0)); then
+    echo "=== full disposable rehearsal and restore ==="
+    /usr/bin/python3 -IB "$tmp/bin/test-full-restore" || status=1
+fi
+if ((status)); then echo 'SAFEGUARDS INCOMPLETE' >&2; exit 1; fi
+echo "SAFEGUARDS PASS $rev"

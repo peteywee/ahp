@@ -1,0 +1,42 @@
+#!/bin/bash
+# 2026-12-24. Independent from the evidence updater and database.
+set -euo pipefail
+umask 077
+rev=${1:?Full reviewed commit required}
+[[ "$rev" =~ ^[a-f0-9]{40}$ && $(git rev-parse "$rev^{commit}") == "$rev" ]]
+systemctl --user is-active ahp-evidence.timer
+test "$(systemctl --user show ahp-evidence.service -p Result --value)" = success
+base="$HOME/.local/share/ahp-documents"
+units="$HOME/.config/systemd/user"
+files=(bin/{documents,boundary-review,evidence-batch,audit-facilities,auto} docs/retrieval.json systemd/ahp-documents.{service,timer})
+mkdir -p "$base" "$units"
+if [[ ! -e "$base/$rev" ]]; then
+    tmp=$(mktemp -d "$base/install-XXXXXXXX")
+    git archive "$rev" "${files[@]}" | tar -x -C "$tmp"
+    mv -T "$tmp" "$base/$rev"
+fi
+for file in "${files[@]}"; do
+    [[ ! -L "$base/$rev/$file" && $(git hash-object --no-filters "$base/$rev/$file") == $(git rev-parse "$rev:$file") ]]
+done
+for unit in ahp-documents.{service,timer}; do
+    if [[ -L "$units/$unit" || -e "$units/$unit" ]]; then
+        [[ ! -L "$units/$unit" ]] && cmp -s "$base/$rev/systemd/$unit" "$units/$unit" || exit 1
+    else
+        install -m 600 "$base/$rev/systemd/$unit" "$units/$unit"
+    fi
+done
+if [[ -L "$base/current" ]]; then
+    [[ $(readlink "$base/current") == "$base/"* ]]
+elif [[ -e "$base/current" ]]; then
+    exit 1
+fi
+ln -sfnT "$base/$rev" "$base/current"
+systemctl --user daemon-reload
+systemctl --user start ahp-documents.service || {
+    journalctl --user -u ahp-documents.service --no-pager -n 12
+    exit 1
+}
+systemctl --user enable --now ahp-documents.timer
+systemctl --user is-active ahp-documents.timer
+journalctl --user -u ahp-documents.service --no-pager -n 6
+systemctl --user list-timers ahp-documents.timer ahp-evidence.timer --no-pager

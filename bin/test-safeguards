@@ -1,0 +1,175 @@
+#!/usr/bin/python3
+"""2026-12-24. Run from a git archive of the reviewed commit. Disposable inputs only."""
+from concurrent.futures import ThreadPoolExecutor
+import os,sys,subprocess,shutil,runpy,tempfile,json,hashlib
+from pathlib import Path
+ROOT=Path(__file__).resolve().parents[1]
+PY='/usr/bin/python3'
+os.umask(0o077)
+def need(ok,msg):
+    if not ok:raise RuntimeError(msg)
+def run(root,name,home,extra=()):
+    env=dict(PATH='/usr/bin:/bin',HOME=str(home),LC_ALL='C.UTF-8',PROJ_NETWORK='OFF',TMPDIR=str(home))
+    p=subprocess.run([PY,'-IB',str(root/'bin'/name),*extra],env=env,cwd=home,
+                     text=True,capture_output=True,timeout=22)
+    return p.returncode,p.stdout+p.stderr
+def mutation(spec):
+    file,old,new,test=spec
+    with tempfile.TemporaryDirectory() as tmp:
+        p=Path(tmp)
+        for folder in ('bin','docs'):shutil.copytree(ROOT/folder,p/folder)
+        f=p/'bin'/file
+        src=f.read_text()
+        need(src.count(old)==1,'Mutation target changed '+old)
+        f.write_text(src.replace(old,new))
+        suite='test-evidence-inputs' if file in ('auto','evidence-batch') else 'test-resilience'
+        rc,log=run(p,suite,p)
+        need(rc==1 and 'FAIL: '+test+' ' in log and 'ERROR:' not in log and 'Ran 13 tests' in log,
+             'Missed or inconclusive mutation '+test+'\n'+log[-700:])
+        return test
+def mutation_detected(rc,log):
+    return rc==1 and ' '.join(log.split())=='ERROR: FAIL unknown uncertainty flags all four results'
+
+def diagnostic_checks():
+    # Exercise the real setup wrapper with synthetic PostgreSQL stderr.
+    from unittest.mock import patch
+    expected='FAIL  unknown uncertainty flags all four results'
+    noise='NOTICE:  PASS  previous assertion\n'*150
+    with tempfile.TemporaryDirectory() as tmp:
+        (Path(tmp)/'postgres').touch()
+        for diagnostic,want in [
+            ('ERROR:  '+expected,True),
+            ('ERROR:  unrelated failure\nERROR:  '+expected,False),
+            ('FATAL:  '+expected,False),
+            ('ERROR:  '+expected+' extra',False),
+            ('CONTEXT:  '+expected,False)]:
+            fake=subprocess.CompletedProcess([],0,'',noise+diagnostic+'\n')
+            with tempfile.TemporaryDirectory(dir=tmp) as home,patch.dict(os.environ,HOME=home,AHP_PGBIN=tmp),patch.object(sys,'argv',['setup','test']),patch.object(subprocess,'run',return_value=fake):
+                try:
+                    runpy.run_path(str(ROOT/'bin/setup'))
+                except SystemExit as error:
+                    need(mutation_detected(1,str(error.code))==want,'Incorrect diagnostic: '+diagnostic)
+                else:
+                    raise RuntimeError('Setup accepted simulated failure')
+        need(not mutation_detected(0,'ERROR:  '+expected),'Accepted successful mutant')
+    print('PASS 6/6 SQL diagnostic controls',flush=True)
+
+def offline():
+    diagnostic_checks()
+    for name in ('test-evidence-inputs','test-resilience'):
+        with tempfile.TemporaryDirectory() as tmp:
+            rc,log=run(ROOT,name,Path(tmp))
+            need(rc==0 and 'Ran 13 tests' in log and log.strip().endswith('OK'),log)
+            print('PASS',name,'13/13',flush=True)
+    changes=[
+        ('evidence-batch','not SOURCE.is_symlink() and not SOURCE.parent.is_symlink()','True','test_source_root'),
+        ('auto','and not SOURCE.parent.is_symlink()','and True','test_parent_root'),
+        ('backup','if old!=replacement:', 'if False:', 'test_rotation_clock_rollback'),
+        ('boundary-review','min(a,c)>=0.99','min(a,c)>0.99','test_geometry'),
+        ('boundary-review',"relation!='INTERIOR' or ","",'test_scope'),
+        ('rehearse','digest(path)==hashes[str(path.relative_to(src))]','True','test_import_rejection')]
+    with ThreadPoolExecutor(3) as pool:
+        for name in pool.map(mutation,changes):print('DETECTED',name)
+    print('PASS 6/6 selected mutations')
+def database():
+    pins=json.loads((ROOT/'docs/lab-test.json').read_text())['files']
+    for path,digest in pins.items():
+        need(hashlib.sha256((ROOT/path).read_bytes()).hexdigest()==digest,'SQL drift '+path)
+    with tempfile.TemporaryDirectory(dir='/tmp') as tmp:
+        home=Path(tmp)
+        rc,log=run(ROOT,'setup',home,['test'])
+        need(rc==0 and 'PASS 35/35' in log,log)
+        print(log.strip(),flush=True)
+        p=home/'mutant'
+        (p/'bin').mkdir(parents=True)
+        shutil.copy(ROOT/'bin/setup',p/'bin/setup')
+        shutil.copytree(ROOT/'sql',p/'sql')
+        f=p/'sql/002_qa_fixes.sql'
+        src=f.read_text()
+        old='r.uncertainty_ft IS NULL OR'
+        need(src.count(old)==1,'SQL mutation target changed')
+        f.write_text(src.replace(old,'FALSE OR'))
+        rc,log=run(p,'setup',home,['test'])
+        need(mutation_detected(rc,log),
+             f'SQL mutation inconclusive rc={rc}: '+log[-900:])
+        print('DETECTED missing screening uncertainty guard')
+def repository_tests(imports):
+    with tempfile.TemporaryDirectory() as tmp:
+        env=dict(HOME=tmp,PATH='/usr/bin:/bin',TMPDIR=tmp,PROJ_NETWORK='OFF')
+        code="""import sys, unittest
+from pathlib import Path
+def flatten(suite):
+    for item in suite:
+        if isinstance(item,unittest.TestSuite):
+            yield from flatten(item)
+        else:
+            yield item
+root=Path(sys.argv[1])
+tests=list(flatten(unittest.defaultTestLoader.discover(str(root/'tests'))))
+expected=set((root/'docs/test-inventory.txt').read_text().splitlines())
+ids=[case.id() for case in tests]
+if len(expected)!=68 or len(set(ids))!=len(ids) or set(ids)!=expected:
+    sys.exit('Test inventory mismatch: '+str(sorted(expected.symmetric_difference(ids))))
+imports=sys.argv[2]=='imports'
+selected=[case for case in tests if case.id().startswith('test_import_once.')==imports]
+result=unittest.TextTestRunner().run(unittest.TestSuite(selected))
+if not result.wasSuccessful() or result.skipped or result.testsRun!=(3 if imports else 65):
+    sys.exit('Incomplete repository tests')
+print('PASS',sys.argv[2],result.testsRun,'tests, zero skipped')
+"""
+        label='imports' if imports else 'repository'
+        result=subprocess.run([PY,'-IB','-c',code,str(ROOT),label],env=env,cwd=tmp,timeout=22)
+        if result.returncode:sys.exit(result.returncode)
+
+def integration():
+    import fcntl
+    repository_tests(False)
+    with tempfile.TemporaryDirectory() as tmp:
+        home=Path(tmp)
+        base=home/'.local/state/ahp-evidence'
+        for folder in (base,base/'documents',base/'tracking'):
+            folder.mkdir(parents=True,mode=0o700,exist_ok=True)
+        for folder,script,action in [(base,'evidence-batch','verify'),(base/'tracking','track','scan')]:
+            with (folder/'lock').open('a') as held:
+                fcntl.flock(held,fcntl.LOCK_EX|fcntl.LOCK_NB)
+                rc,log=run(ROOT,script,home,[action])
+                need(rc==1 and 'BlockingIOError' in log and 'fcntl.flock' in log,log[-500:])
+        need(not (base/'tracking/cases.sqlite').exists() and not (base/'latest.json').exists(),
+             'Unexpected state during lock contention')
+        print('PASS evidence and tracker contention, no ledger or snapshot published')
+
+def screening():
+    with tempfile.TemporaryDirectory(dir='/tmp') as tmp:
+        os.environ['HOME']=tmp
+        os.environ.pop('AHP_PGBIN',None)
+        s=runpy.run_path(str(ROOT/'bin/storage'))
+        data=Path(tmp)/'synthetic'
+        s['run']('initdb','-D',data,'--auth-local=peer','--auth-host=reject','--locale=C.UTF-8','-E','UTF8')
+        s['sql'](data,'postgres','CREATE EXTENSION postgis;')
+        for name,marker in [('test_evidence_gates','PASS 17 synthetic evidence checks'),
+                            ('test_screening_geometry','PASS 7 separations, containment and 7 topology checks')]:
+            log=s['sql'](data,'postgres',(ROOT/'sql'/(name+'.sql')).read_text())
+            need('NOTICE:  '+marker in log,'Missing SQL result '+name)
+            print(marker)
+
+def physical():
+    with tempfile.TemporaryDirectory(dir='/tmp') as tmp:
+        home=Path(tmp)
+        os.environ['HOME']=tmp
+        os.environ.pop('AHP_PGBIN',None)
+        s=runpy.run_path(str(ROOT/'bin/storage'))
+        data=home/'fixture'
+        s['run']('initdb','-D',data,'--auth-local=peer','--auth-host=reject','--locale=C.UTF-8','-E','UTF8')
+        dest=home/'archive'
+        dest.mkdir()
+        sig=s['backup'](data,dest)
+        s['restore'](dest,sig,home/'restored')
+        need(s['inventory'](data)==s['inventory'](home/'restored'),'Restored data mismatch')
+        (dest/'cluster/PG_VERSION').write_text('17\n\n')
+        try:s['restore'](dest,sig,home/'rejected')
+        except RuntimeError as e:need(str(e)=='Bad backup',str(e))
+        else:raise RuntimeError('Accepted changed cluster')
+        need(not (home/'rejected').exists(),'Unexpected restore target')
+        print('PASS disposable PG17 physical restore and corruption rejection')
+if __name__=='__main__':
+    {'imports':lambda:repository_tests(True),'integration':integration,'screening':screening,'offline':offline,'database':database,'physical':physical}[sys.argv[1]]()
