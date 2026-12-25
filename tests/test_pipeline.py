@@ -1,0 +1,93 @@
+import contextlib, io, json, runpy, tempfile, unittest
+from pathlib import Path
+root = Path(__file__).resolve().parents[1]
+run = runpy.run_path(str(root/'bin/pipeline'))['run']
+
+class Pipeline(unittest.TestCase):
+    def exercise(self, fail='', only=None):
+        calls=[]
+        with tempfile.TemporaryDirectory() as d, contextlib.redirect_stdout(io.StringIO()):
+            def worker(stage):
+                calls.append(stage)
+                if stage == 'backup':
+                    self.assertEqual(run(Path(d),worker),75)
+                if stage == fail:
+                    return 1
+                return 0
+            rc=run(Path(d),worker,only)
+            rows=[json.loads(x) for x in (Path(d)/'runs.jsonl').read_text().splitlines()]
+            self.assertEqual(len({r['run'] for r in rows}),1)
+            self.assertEqual(rows[-1]['status'],'FAIL' if fail else 'PASS')
+            self.assertEqual(rc,int(bool(fail)))
+            return calls,rows
+
+    def test_order_and_lock(self):
+        self.assertEqual(self.exercise()[0],['backup','check','evidence','documents'])
+    def test_block(self):
+        calls,rows=self.exercise('evidence')
+        self.assertEqual(calls,['backup','check','evidence'])
+        self.assertEqual(rows[-2]['status'],'BLOCKED')
+    def test_isolation(self):
+        for failed in ['check','backup','documents']:
+            self.assertEqual(len(self.exercise(failed)[0]),4)
+    def test_retry(self):
+        self.assertEqual(self.exercise(only='documents')[0],['evidence','documents'])
+        self.assertEqual(self.exercise(only='check')[0],['check'])
+    def test_single_timer(self):
+        self.assertEqual([p.name for p in (root/'systemd').glob('ahp-*.timer')],['ahp-pipeline.timer'])
+        timer=(root/'systemd/ahp-pipeline.timer').read_text()
+        self.assertIn('02:00:00 America/Chicago',timer)
+        self.assertIn('Persistent=true',timer)
+    def test_guard(self):
+        service=(root/'systemd/ahp-documents.service').read_text()
+        self.assertIn('evidence-batch verify',service)
+        self.assertNotIn('ahp-evidence.timer',service)
+
+class Catchup(unittest.TestCase):
+    def setUp(self):
+        import datetime
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.folder=Path(temp.name)
+        self.calls=[]
+        self.now=datetime.datetime.fromisoformat
+    def execute(self, at, **kw):
+        with contextlib.redirect_stdout(io.StringIO()):
+            return run(self.folder,lambda x:self.calls.append(x) or 0,
+                       clock=lambda:self.now(at),due=True,**kw)
+    def test_off_for_days(self):
+        for day in (20,24,24):
+            self.assertEqual(self.execute(f'2026-12-{day}T10:00:00-06:00'),0)
+        self.assertEqual(len(self.calls),8)
+    def test_before_and_after(self):
+        for time in ('23:00','01:59','02:00','02:01'):
+            day=23 if time=='23:00' else 24
+            self.execute(f'2026-12-{day}T{time}:00-06:00')
+        self.assertEqual(len(self.calls),8)
+    def test_interrupted(self):
+        with self.assertRaises(KeyboardInterrupt),contextlib.redirect_stdout(io.StringIO()):
+            run(self.folder,lambda x: (_ for _ in ()).throw(KeyboardInterrupt()),due=True)
+        self.execute('2026-12-24T12:00-06:00')
+        self.assertEqual(len(self.calls),4)
+    def test_failure_retry(self):
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(run(self.folder,lambda x:1,due=True),1)
+        self.assertFalse((self.folder/'completed.json').exists())
+        self.execute('2026-12-24T12:00-06:00')
+        self.assertEqual(len(self.calls),4)
+    def test_partial(self):
+        self.execute('2026-12-24T12:00-06:00',only='check')
+        self.execute('2026-12-24T12:01-06:00')
+        self.assertEqual(len(self.calls),5)
+    def test_dst(self):
+        for at in ['2027-03-14T01:59-06:00','2027-03-14T03:00-05:00','2027-03-14T03:01-05:00']:
+            self.execute(at)
+        self.assertEqual(len(self.calls),8)
+    def test_startup_wiring(self):
+        self.assertIn('OnStartupSec=1s',(root/'systemd/ahp-pipeline.timer').read_text())
+        self.assertIn('ahp-pipeline --due',(root/'systemd/ahp-pipeline.service').read_text())
+    def test_cross_deadline(self):
+        times=iter(self.now('2026-12-24T'+t+':00-06:00') for t in ['01:59','02:01','02:01','02:02'])
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(run(self.folder,lambda x:self.calls.append(x) or 0,due=True,clock=lambda:next(times)),0)
+        self.assertEqual(len(self.calls),8)

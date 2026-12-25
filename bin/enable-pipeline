@@ -1,0 +1,48 @@
+#!/bin/bash
+# 2026-12-24. Only after worker installation and review of the local schedules.
+set -euo pipefail
+umask 077
+rev=${1:?reviewed commit}
+[[ $rev =~ ^[a-f0-9]{40}$ && $(git rev-parse "$rev^{commit}") == "$rev" ]]
+ctl=(systemctl --user)
+units="$HOME/.config/systemd/user"
+dest="$HOME/.local/bin/ahp-pipeline"
+tmp=$(mktemp -d)
+trap 'rm -rf -- "$tmp"' EXIT
+git archive "$rev" bin/pipeline systemd | tar -x -C "$tmp"
+"${ctl[@]}" show-environment >/dev/null
+if command -v crontab >/dev/null; then
+    LC_ALL=C crontab -l >"$tmp/jobs" 2>"$tmp/error" || grep -q '^no crontab for ' "$tmp/error"
+    if grep -qF '# ahp-auto' "$tmp/jobs"; then echo 'Review old ahp-auto cron entries first' >&2; exit 1; fi
+fi
+for unit in ahp-{backup,check,evidence,documents}.service ahp-evidence.service.d/30-boundary-review.conf; do
+    cmp "$tmp/systemd/$unit" "$units/$unit"
+done
+for file in "$dest" "$units"/ahp-pipeline.{timer,service}; do
+    [[ ! -e "$file" && ! -L "$file" ]] || { echo "Review existing $file"; exit 1; }
+done
+old=()
+for unit in ahp-{backup,check,evidence,documents}.timer; do
+    state=$("${ctl[@]}" show "$unit" -p ActiveState --value)
+    enabled=$("${ctl[@]}" show "$unit" -p UnitFileState --value)
+    case "$state/$enabled" in
+        active/enabled) old+=("$unit");;
+        inactive/disabled|inactive/) ;;
+        *) echo "Review $unit $state/$enabled"; exit 1;;
+    esac
+done
+install -m 700 "$tmp/bin/pipeline" "$dest"
+install -m 600 "$tmp"/systemd/ahp-pipeline.{timer,service} "$units/"
+"${ctl[@]}" daemon-reload
+rollback() {
+    trap - ERR INT TERM
+    "${ctl[@]}" disable --now ahp-pipeline.timer || echo 'Check master timer manually' >&2
+    if (( ${#old[@]} )); then "${ctl[@]}" enable --now "${old[@]}"; fi
+    exit 1
+}
+trap rollback ERR INT TERM
+if (( ${#old[@]} )); then "${ctl[@]}" disable --now "${old[@]}"; fi
+"${ctl[@]}" start ahp-pipeline.service
+"${ctl[@]}" enable --now ahp-pipeline.timer
+"${ctl[@]}" is-active ahp-pipeline.timer
+"${ctl[@]}" list-timers ahp-pipeline.timer --no-pager

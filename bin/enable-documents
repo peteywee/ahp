@@ -4,11 +4,11 @@ set -euo pipefail
 umask 077
 rev=${1:?Full reviewed commit required}
 [[ "$rev" =~ ^[a-f0-9]{40}$ && $(git rev-parse "$rev^{commit}") == "$rev" ]]
-systemctl --user is-active ahp-evidence.timer
+systemctl --user cat ahp-evidence.service >/dev/null
 test "$(systemctl --user show ahp-evidence.service -p Result --value)" = success
 base="$HOME/.local/share/ahp-documents"
 units="$HOME/.config/systemd/user"
-files=(bin/{documents,boundary-review,evidence-batch,audit-facilities,auto} docs/retrieval.json systemd/ahp-documents.{service,timer})
+files=(bin/{documents,boundary-review,evidence-batch,audit-facilities,auto} docs/retrieval.json systemd/ahp-documents.service)
 mkdir -p "$base" "$units"
 if [[ ! -e "$base/$rev" ]]; then
     tmp=$(mktemp -d "$base/install-XXXXXXXX")
@@ -18,7 +18,15 @@ fi
 for file in "${files[@]}"; do
     [[ ! -L "$base/$rev/$file" && $(git hash-object --no-filters "$base/$rev/$file") == $(git rev-parse "$rev:$file") ]]
 done
-for unit in ahp-documents.{service,timer}; do
+# Upgrade only the exact reviewed legacy service. Leave custom units alone.
+legacy=7a104432ae8fc22b71415a272b5ee8ce2cd95f67
+file="$units/ahp-documents.service"
+if [[ -f "$file" && ! -L "$file" ]] && ! cmp -s "$base/$rev/systemd/ahp-documents.service" "$file"; then
+    [[ $(git hash-object --no-filters "$file") == $(git rev-parse "$legacy:systemd/ahp-documents.service") ]]
+    [[ $(systemctl --user show ahp-documents.service -p ActiveState --value) == inactive ]]
+    install -m 600 "$base/$rev/systemd/ahp-documents.service" "$file"
+fi
+for unit in ahp-documents.service; do
     if [[ -L "$units/$unit" || -e "$units/$unit" ]]; then
         [[ ! -L "$units/$unit" ]] && cmp -s "$base/$rev/systemd/$unit" "$units/$unit" || exit 1
     else
@@ -36,7 +44,4 @@ systemctl --user start ahp-documents.service || {
     journalctl --user -u ahp-documents.service --no-pager -n 12
     exit 1
 }
-systemctl --user enable --now ahp-documents.timer
-systemctl --user is-active ahp-documents.timer
 journalctl --user -u ahp-documents.service --no-pager -n 6
-systemctl --user list-timers ahp-documents.timer ahp-evidence.timer --no-pager

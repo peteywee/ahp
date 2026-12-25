@@ -108,12 +108,12 @@ root=Path(sys.argv[1])
 tests=list(flatten(unittest.defaultTestLoader.discover(str(root/'tests'))))
 expected=set((root/'docs/test-inventory.txt').read_text().splitlines())
 ids=[case.id() for case in tests]
-if len(expected)!=68 or len(set(ids))!=len(ids) or set(ids)!=expected:
+if len(expected)!=84 or len(set(ids))!=len(ids) or set(ids)!=expected:
     sys.exit('Test inventory mismatch: '+str(sorted(expected.symmetric_difference(ids))))
 imports=sys.argv[2]=='imports'
 selected=[case for case in tests if case.id().startswith('test_import_once.')==imports]
 result=unittest.TextTestRunner().run(unittest.TestSuite(selected))
-if not result.wasSuccessful() or result.skipped or result.testsRun!=(3 if imports else 65):
+if not result.wasSuccessful() or result.skipped or result.testsRun!=(3 if imports else 81):
     sys.exit('Incomplete repository tests')
 print('PASS',sys.argv[2],result.testsRun,'tests, zero skipped')
 """

@@ -8,23 +8,23 @@ The installer and each refresh check three ordinance PDFs and the facility parce
 
 On Debian 13 use the AHP owner account with curl, python3-gdal and the original ~/ahp/current release with its pinned MANIFEST.json. From a reviewed Git checkout, run `/usr/bin/python3 -IB bin/evidence-batch refresh` for a public-source pull or `/usr/bin/python3 -IB bin/evidence-batch verify` for offline replay. No database connection is opened. Each public request is limited to 18 seconds and 15 MB. No local addresses or coordinates are submitted. Source URLs use a fixed region or county.
 
-To install the optional weekly check from an exact reviewed commit, use the following from the repository root with the full commit ID in the shell variable rev.
+To install the evidence worker from an exact reviewed commit, use the following from the repository root with the full commit ID in the shell variable rev.
 
 ```bash
 set -o pipefail
 git show "$rev:bin/enable-evidence" | bash -s -- "$rev"
 ```
 
-This immediately stages data and replays the results before enabling a Sunday 06:00 Central user timer with up to five minutes of jitter and catch-up. Keep Linux awake for the initial check. The timer is independent of database backups. A failed service may leave an older successful receipt. Inspect the latest service result and timestamp together.
+Setup stages and verifies the data immediately. See [pipeline scheduling](pipeline.md). Check the result timestamp because an older receipt can survive a failure.
 
 ```bash
 systemctl --user show ahp-evidence.service -p Result -p ExecMainStatus
 journalctl --user -u ahp-evidence.service -n 15 --no-pager
 ~/.local/share/ahp-evidence/current/bin/evidence-batch verify
-systemctl --user list-timers ahp-evidence.timer --no-pager
+systemctl --user list-timers ahp-pipeline.timer --no-pager
 ```
 
-Pause with `systemctl --user disable --now ahp-evidence.timer`. Failed checks require review. The job does not send notifications or records requests. Keep ~/.local/state/ahp-evidence private. latest.json points to the most recent validated batch. Each content-addressed folder includes response files, a review queue and a receipt. Identical batches reuse storage. Stop before a ninth distinct edition and review retention. No database backups are created or rotated. A changed agency ID set or selected total on subsequent refreshes, altered pinned inputs, failed ID reconciliation or invalid geometry stops publication. An unchanged ID does not prove unchanged attributes. Snapshots represent a retrieval interval across agencies, with no guarantee of simultaneous upstream state.
+Pausing the master timer also pauses backup scheduling. Pause with `systemctl --user disable --now ahp-pipeline.timer`. Failed checks require review. The job does not send notifications or records requests. Keep ~/.local/state/ahp-evidence private. latest.json points to the most recent validated batch. Each content-addressed folder includes response files, a review queue and a receipt. Identical batches reuse storage. Stop before a ninth distinct edition and review retention. No database backups are created or rotated. A changed agency ID set or selected total on subsequent refreshes, altered pinned inputs, failed ID reconciliation or invalid geometry stops publication. An unchanged ID does not prove unchanged attributes. Snapshots represent a retrieval interval across agencies, with no guarantee of simultaneous upstream state.
 
 ## Findings on the 2026-12-24 research copy
 

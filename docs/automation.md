@@ -11,7 +11,7 @@ rev=$(git rev-parse HEAD) &&
 git show "$rev:bin/enable-auto" | bash -s -- "$rev"
 ```
 
-The first check runs immediately. The user systemd timer checks at startup and roughly hourly while Linux is active. If no user manager is available, an active cron daemon with crontab support can run the same check at daemon startup and minute 17 of each hour. With neither scheduler available the installer attempts one check and returns exit 2 if it succeeds. No wakeups or cloud jobs. No automatic Git pulls, GIS downloads, reporting to third parties, persistent connections or database promotions.
+The installer runs an immediate offline check. The daily pipeline handles scheduling. No automatic Git pulls or database promotions.
 
 ## Inspect or repeat
 
@@ -27,7 +27,7 @@ Private results live in `~/.local/state/ahp-check`. The atomic latest.json recor
 
 ## Disable
 
-For systemd run `systemctl --user disable --now ahp-check.timer`. For cron use `crontab -e` and remove only the two lines ending in `# ahp-auto`. Disabling future checks leaves the local command, receipts and database intact.
+See [pipeline scheduling](pipeline.md) for how to pause all scheduled jobs.
 
 ## Verification
 

@@ -1,0 +1,13 @@
+[Unit]
+Description=AHP daily maintenance with private checkpoint log
+StartLimitIntervalSec=30min
+StartLimitBurst=95
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -IB %h/.local/bin/ahp-pipeline --due
+UMask=0077
+NoNewPrivileges=yes
+TimeoutStartSec=30min
+Restart=no
+RestartForceExitStatus=75
+RestartSec=20s

@@ -7,6 +7,6 @@ Type=oneshot
 UMask=0077
 Nice=10
 NoNewPrivileges=yes
-ExecStartPre=/usr/bin/systemctl --user is-active ahp-evidence.timer
+ExecStartPre=/usr/bin/python3 -IB %h/.local/share/ahp-evidence/current/bin/evidence-batch verify
 ExecStart=/usr/bin/python3 -IB %h/.local/share/ahp-documents/current/bin/documents
 TimeoutStartSec=120

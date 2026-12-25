@@ -11,7 +11,7 @@ base="$HOME/.local/share/ahp-evidence"
 units="$HOME/.config/systemd/user"
 mkdir -p "$base" "$units"
 hook=ahp-evidence.service.d/30-boundary-review.conf
-files=(bin/auto bin/boundary-review "systemd/$hook" bin/evidence-batch bin/audit-facilities systemd/ahp-evidence.{service,timer})
+files=(bin/auto bin/boundary-review "systemd/$hook" bin/evidence-batch bin/audit-facilities systemd/ahp-evidence.service)
 if [[ ! -d "$base/$rev" ]]; then
     tmp=$(mktemp -d "$base/setup-XXXXXXXX")
     git archive "$rev" "${files[@]}" | tar -x -C "$tmp"
@@ -22,7 +22,7 @@ for f in "${files[@]}"; do
 done
 /usr/bin/python3 -IB "$base/$rev/bin/evidence-batch" recover
 mkdir -p "$units/ahp-evidence.service.d"
-for unit in ahp-evidence.{service,timer} "$hook"; do
+for unit in ahp-evidence.service "$hook"; do
     if [[ -e "$units/$unit" || -L "$units/$unit" ]]; then
         cmp -s "$base/$rev/systemd/$unit" "$units/$unit" || { echo "Different existing $unit"; exit 1; }
     else
@@ -38,6 +38,3 @@ ln -sfnT "$base/$rev" "$base/current"
 systemctl --user daemon-reload
 systemctl --user start ahp-evidence.service || { journalctl --user -u ahp-evidence.service --no-pager -n 15; exit 1; }
 /usr/bin/python3 -IB "$base/current/bin/evidence-batch" verify
-systemctl --user enable --now ahp-evidence.timer
-systemctl --user is-active ahp-evidence.timer
-systemctl --user list-timers ahp-evidence.timer --no-pager

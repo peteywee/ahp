@@ -6,7 +6,7 @@ rev=${1:?full tested commit}
 [[ "$rev" =~ ^[0-9a-f]{40}$ && "$(git rev-parse "$rev^{commit}")" == "$rev" ]]
 tmp=$(mktemp -d /tmp/ahp-guards-XXXXXXXX)
 trap 'rm -rf -- "$tmp"' EXIT
-timeout 20s git archive "$rev" bin docs sql tests | tar -x -C "$tmp"
+timeout 20s git archive "$rev" bin docs sql tests systemd | tar -x -C "$tmp"
 printf 'CHECKING %s\n' "$rev"
 status=0
 for lane in integration imports offline tracker database physical screening; do

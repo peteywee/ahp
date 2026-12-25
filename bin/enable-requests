@@ -4,7 +4,7 @@ set -euo pipefail
 umask 077
 rev=${1:?Full reviewed commit required}
 [[ "$rev" =~ ^[a-f0-9]{40}$ && $(git rev-parse "$rev^{commit}") == "$rev" ]]
-systemctl --user is-active ahp-documents.timer
+systemctl --user cat ahp-documents.service >/dev/null
 test "$(systemctl --user show ahp-documents.service -p Result --value)" = success
 base="$HOME/.local/share/ahp-requests"
 units="$HOME/.config/systemd/user"
