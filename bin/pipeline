@@ -63,6 +63,9 @@ def progress(folder, day, receipt_run=None, *, recover=False):
         if stage == 'pipeline' and status == 'START':
             if e.get('day') != str(day) or e.get('scope') != 'all':
                 continue
+            # A receipt can only certify the latest full run for this day.
+            require(receipt_run is None or run is None,
+                    "Receipt superseded by newer full run, inspect journal")
             if receipt_run is not None and e['run'] != receipt_run:
                 continue
             require(not pending, 'Unknown worker outcome before next run')

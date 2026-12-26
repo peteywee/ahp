@@ -195,3 +195,58 @@ class ScheduledRecovery(unittest.TestCase):
                       '2026-12-26T10:00:00Z',None,'bad','2026-12-25T12:00:00'):
             self.assertFalse(fresh(stamp,now), stamp)
         self.assertFalse(fresh('2026-12-25T08:00:09Z', now + dt.timedelta(minutes=1)))
+
+    def test_superseded_receipt(self):
+        import shutil, subprocess, sys
+        self.day = self.runner['day']()
+        self.assertEqual(self.execute(), 0)
+        def interrupt(stage):
+            self.assertEqual(stage, 'backup')
+            raise KeyboardInterrupt
+        with self.assertRaises(KeyboardInterrupt), contextlib.redirect_stdout(io.StringIO()):
+            run(self.folder, interrupt)
+        before = self.log.read_bytes(), self.receipt.read_bytes()
+        with self.assertRaisesRegex(SystemExit, 'newer full run'):
+            self.execute()
+        self.assertEqual(len(self.calls), 4)
+        self.assertEqual((self.log.read_bytes(), self.receipt.read_bytes()), before)
+
+        state = self.folder/'.local/state/ahp-pipeline'
+        state.mkdir(parents=True, mode=0o700)
+        for path in (self.log, self.receipt):
+            shutil.copy(path, state)
+        commands = self.folder/'.local/bin'
+        shutil.copy(root/'bin/ahp-scheduled-v2', commands)
+        ctl = commands/'systemctl'
+        ctl.write_text("""#!/bin/sh
+case "$2:$3:$5" in
+  show:*:UnitFileState) echo enabled;;
+  show:*:LoadState) echo not-found;;
+  show:*:ExecStart) echo "$HOME/.local/bin/ahp-scheduled-v2";;
+  show:*:Result) echo success;;
+  show:ahp-pipeline.timer:*|show:*.path:*) echo active;;
+  show:*) echo inactive;;
+  *) /usr/bin/touch "$HOME/unexpected"; exit 1;;
+esac
+""")
+        ctl.chmod(0o700)
+        for name in ('ahp-resume', 'ahp-status'):
+            with self.subTest(name=name):
+                result = subprocess.run([sys.executable, '-IB', str(root/'bin'/name)],
+                    env={'HOME':str(self.folder), 'PATH':str(commands)},
+                    capture_output=True, text=True, timeout=5)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn('newer full run', result.stderr)
+                self.assertFalse((self.folder/"unexpected").exists())
+                self.assertEqual(tuple((state/p.name).read_bytes()
+                                       for p in (self.log,self.receipt)), before)
+
+    def test_replacement_receipt(self):
+        self.day = self.runner['day']()
+        self.assertEqual(self.execute(), 0)
+        first = self.receipt.read_bytes()
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(run(self.folder, lambda s: 0), 0)
+        self.assertNotEqual(self.receipt.read_bytes(), first)
+        self.assertEqual(self.execute(), 0)
+        self.assertEqual(len(self.calls), 4)

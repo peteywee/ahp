@@ -6,7 +6,7 @@ d=h/'.local/state/ahp-pipeline'
 src=h/'.local/bin/ahp-pipeline'
 def check(ok,msg):
     if not ok: raise SystemExit(msg)
-check(hashlib.sha256(src.read_bytes()).hexdigest()=='2d7134fc078802e764a15c3502d6b005b4c44e01466eafa86878b6f0f6ada93b','Pipeline changed')
+check(hashlib.sha256(src.read_bytes()).hexdigest()=='d1a5d707865fa33291dc0f3e97a04bfd62a61ef6a4af8d48b5f0bfd9e91417ea','Pipeline changed')
 p=runpy.run_path(str(src))
 steps=p['STEPS']
 def day():

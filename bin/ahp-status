@@ -96,7 +96,7 @@ worker = home / ".local/bin/ahp-scheduled-v2"
 check(
     str(worker) in prop("pipeline.service", "ExecStart")
     and sha(worker) ==
-    "e8b3f864a5136cd7d76bf26f53ae9850119ef13c0594f60204c6dd03e76901f2",
+    "a578a7ee18bf90d4546110ffa07192165d794a865cea2d9190b2a2888dec3e3a",
     "V2 runner integrity"
 )
 
@@ -130,7 +130,7 @@ section("05 | EXECUTION HISTORY")
 log = root / "runs.jsonl"
 
 core = home / ".local/bin/ahp-pipeline"
-if sha(core) != "2d7134fc078802e764a15c3502d6b005b4c44e01466eafa86878b6f0f6ada93b":
+if sha(core) != "d1a5d707865fa33291dc0f3e97a04bfd62a61ef6a4af8d48b5f0bfd9e91417ea":
     sys.exit("STOP pipeline integrity mismatch")
 api = runpy.run_path(str(core))
 events = list(api['history'](log))

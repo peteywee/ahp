@@ -29,7 +29,7 @@ def need(ok, why):
 
 need(
     hashlib.sha256(script.read_bytes()).hexdigest()
-    == "2d7134fc078802e764a15c3502d6b005b4c44e01466eafa86878b6f0f6ada93b",
+    == "d1a5d707865fa33291dc0f3e97a04bfd62a61ef6a4af8d48b5f0bfd9e91417ea",
     "Installed pipeline differs from the tested version"
 )
 
