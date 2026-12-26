@@ -82,3 +82,6 @@ test_pipeline.Pipeline.test_retry
 test_pipeline.Pipeline.test_single_timer
 test_pipeline_install.Switch.test_rollback
 test_pipeline_install.Switch.test_switch
+test_pipeline.ScheduledRecovery.test_partial_after_interrupt
+test_pipeline.ScheduledRecovery.test_unbacked_receipt
+test_pipeline.ScheduledRecovery.test_stale_checkpoint

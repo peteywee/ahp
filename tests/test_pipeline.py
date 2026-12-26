@@ -91,3 +91,61 @@ class Catchup(unittest.TestCase):
         with contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(run(self.folder,lambda x:self.calls.append(x) or 0,due=True,clock=lambda:next(times)),0)
         self.assertEqual(len(self.calls),8)
+
+
+class ScheduledRecovery(unittest.TestCase):
+    def setUp(self):
+        import datetime, shutil, os
+        from unittest.mock import patch
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.folder = Path(temp.name)
+        commands = self.folder/'.local/bin'
+        commands.mkdir(parents=True)
+        shutil.copy(root/'bin/pipeline',commands/'ahp-pipeline')
+        mask = os.umask(0o077)
+        try:
+            with patch.object(Path,'home',return_value=self.folder):
+                self.runner = runpy.run_path(str(root/'bin/ahp-scheduled-v2'))
+        finally:
+            os.umask(mask)
+        self.day = datetime.date(2026,12,25)
+        self.calls = []
+        self.log = self.folder/'runs.jsonl'
+        self.log.touch()
+        self.receipt = self.folder/'completed.json'
+
+    def execute(self):
+        with contextlib.redirect_stdout(io.StringIO()):
+            return self.runner['execute'](self.folder,lambda s:self.calls.append(s) or 0,lambda:self.day)
+
+    def test_partial_after_interrupt(self):
+        with self.assertRaises(KeyboardInterrupt), contextlib.redirect_stdout(io.StringIO()):
+            self.runner['execute'](self.folder,lambda s:(_ for _ in ()).throw(KeyboardInterrupt()),lambda:self.day)
+        with contextlib.redirect_stdout(io.StringIO()):
+            run(self.folder,lambda s:0,only='check',clock=lambda:self.runner['dt'].datetime(2026,12,25,15,tzinfo=self.runner['dt'].timezone.utc))
+        with self.assertRaisesRegex(SystemExit,'Unknown outcome for backup'):
+            self.execute()
+        self.assertEqual(self.calls,[])
+        self.assertFalse(self.receipt.exists())
+
+    def test_unbacked_receipt(self):
+        self.assertEqual(self.execute(),0)
+        self.assertEqual(self.execute(),0)
+        self.assertEqual(len(self.calls),4)
+        self.log.write_text('')
+        with self.assertRaisesRegex(SystemExit,'Receipt does not match'):
+            self.execute()
+        self.assertEqual(len(self.calls),4)
+
+    def test_stale_checkpoint(self):
+        self.assertEqual(self.execute(),0)
+        run_id = json.loads(self.receipt.read_text())['run']
+        self.receipt.unlink()
+        self.log.write_text(''.join(self.log.read_text().splitlines(True)[:-1]))
+        stale = self.folder/(run_id+'.tmp')
+        stale.write_text('interrupted')
+        self.assertEqual(self.execute(),0)
+        self.assertEqual(self.execute(),0)
+        self.assertEqual(len(self.calls),4)
+        self.assertEqual(stale.read_text(),'interrupted')

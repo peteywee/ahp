@@ -95,7 +95,7 @@ worker = home / ".local/bin/ahp-scheduled-v2"
 check(
     str(worker) in prop("pipeline.service", "ExecStart")
     and sha(worker) ==
-    "f9e23596281a96f1ed6edddb78b70039c012d474279803249e48b37b36275582",
+    "7dbf0f32abb96444eeb17606036fd0c2d384d4548d26d34a0cc8d3118d1a97dd",
     "V2 runner integrity"
 )
 

@@ -29,7 +29,7 @@ def need(ok, why):
 
 need(
     hashlib.sha256(script.read_bytes()).hexdigest()
-    == "28bb095a7cc2875ad4c84852acbbb70333a3de94dc4a9f5bc4e67b228a8df14f",
+    == "c5b17d05dcd295340133bf07ace78458f9f9dbab3f0bb88e798aef7c4ca64be5",
     "Installed pipeline differs from the tested version"
 )
 
@@ -147,6 +147,7 @@ if receipt.exists():
             "Invalid daily receipt"
         )
 
+        p['progress'](root, day, json.loads(receipt.read_text())['run'])
         for step in steps:
             print("SKIP ", step)
 
@@ -159,55 +160,7 @@ if receipt.exists():
 # JOB 05 — RECONSTRUCT PREVIOUS PROGRESS
 # =========================================
 
-run = None
-done = {}
-pending = None
-
-for line in (root / "runs.jsonl").read_text().splitlines():
-
-    e = json.loads(line)
-    stage = e["stage"]
-    status = e["status"]
-
-    if stage == "pipeline" and status == "START":
-
-        run = (
-            e["run"]
-            if e.get("day") == str(day)
-            and e.get("scope") == "all"
-            else None
-        )
-
-        done = {}
-        pending = None
-
-    elif run and e["run"] == run and stage in steps:
-
-        if status == "START":
-            pending = stage
-
-        elif status in ("PASS", "FAIL", "BLOCKED"):
-
-            pending = None
-
-            if status == "PASS" and e.get("exit_code") == 0:
-                done[stage] = "PASS"
-
-            else:
-                done.pop(stage, None)
-
-                if stage == "evidence":
-                    done.pop("documents", None)
-
-need(
-    not pending,
-    f"{pending} interrupted with unknown outcome, inspect journal"
-)
-
-need(
-    not ("documents" in done and "evidence" not in done),
-    "Inconsistent evidence"
-)
+run, done = p['progress'](root, day)
 
 
 # =========================================

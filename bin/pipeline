@@ -26,8 +26,60 @@ def completed(folder, day):
             and receipt.get('steps') == dict.fromkeys(STEPS,'PASS')
             and bool(receipt.get('run')))
 
+
+def progress(folder, day, receipt_run=None):
+    """Replay one day's full runs. A partial job cannot settle an unknown outcome."""
+    run, pending, done, final = None, None, {}, False
+    def require(ok, why):
+        if not ok:
+            raise SystemExit('STOP '+why)
+    log = folder/'runs.jsonl'
+    if not log.exists() and receipt_run is None:
+        return None, {}
+    for line in log.read_text().splitlines():
+        e = json.loads(line)
+        stage, status = e['stage'], e['status']
+        if stage == 'pipeline' and status == 'START':
+            if e.get('day') != str(day) or e.get('scope') != 'all':
+                continue
+            if receipt_run is not None and e['run'] != receipt_run:
+                continue
+            require(not pending, 'Unknown worker outcome before next run')
+            run, done, final = e['run'], {}, False
+            require(isinstance(run,str) and len(run)==32 and all(c in '0123456789abcdef' for c in run),
+                    'Invalid run ID')
+            continue
+        if not run or e['run'] != run:
+            continue
+        if stage == 'pipeline':
+            final = status == 'PASS' and e.get('scope') == 'all'
+            continue
+        require(stage in STEPS, 'Unknown worker')
+        final = False
+        if status == 'START':
+            require(not pending, 'Overlapping workers')
+            pending = stage
+            done.pop(stage,None)
+            if stage == 'evidence':
+                done.pop('documents',None)
+        else:
+            require((pending == stage and status in ('PASS','FAIL')) or
+                    (not pending and status == 'BLOCKED'), 'Invalid worker history')
+            pending = None
+            if status == 'PASS':
+                require(e.get('exit_code') == 0, 'Invalid success code')
+                require(stage != 'documents' or 'evidence' in done, 'Missing evidence')
+                done[stage] = 'PASS'
+            else:
+                done.pop(stage,None)
+    require(not pending, f'Unknown outcome for {pending}, inspect journal')
+    if receipt_run is not None:
+        require(run == receipt_run and final and done == dict.fromkeys(STEPS,'PASS'),
+                'Receipt does not match completed worker history')
+    return run, done
+
 def checkpoint(folder, day, run_id, results):
-    tmp = folder/(run_id+'.tmp')
+    tmp = folder/(uuid.uuid4().hex+'.tmp')
     with tmp.open('x') as out:
         json.dump(dict(day=day.isoformat(),run=run_id,steps=results),out)
         out.flush()
@@ -67,6 +119,7 @@ def run(folder, worker=start, only=None, due=False, clock=lambda: dt.datetime.no
                 print(line, flush=True)
             day = due_day(clock())
             if due and only is None and completed(folder,day):
+                progress(folder,day,json.loads((folder/'completed.json').read_text())['run'])
                 record('pipeline','SKIP',day=day.isoformat(),reason='already completed')
                 return 0
             record('pipeline','START',day=day.isoformat(), scope=only or 'all')
