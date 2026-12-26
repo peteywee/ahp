@@ -2,6 +2,7 @@
 
 import datetime as dt
 import hashlib
+import runpy
 import json
 import subprocess
 import sys
@@ -95,7 +96,7 @@ worker = home / ".local/bin/ahp-scheduled-v2"
 check(
     str(worker) in prop("pipeline.service", "ExecStart")
     and sha(worker) ==
-    "7dbf0f32abb96444eeb17606036fd0c2d384d4548d26d34a0cc8d3118d1a97dd",
+    "e8b3f864a5136cd7d76bf26f53ae9850119ef13c0594f60204c6dd03e76901f2",
     "V2 runner integrity"
 )
 
@@ -128,10 +129,11 @@ section("05 | EXECUTION HISTORY")
 
 log = root / "runs.jsonl"
 
-events = [
-    json.loads(line)
-    for line in log.read_text().splitlines()
-]
+core = home / ".local/bin/ahp-pipeline"
+if sha(core) != "2d7134fc078802e764a15c3502d6b005b4c44e01466eafa86878b6f0f6ada93b":
+    sys.exit("STOP pipeline integrity mismatch")
+api = runpy.run_path(str(core))
+events = list(api['history'](log))
 
 print("LOG BYTES", log.stat().st_size)
 
@@ -166,6 +168,7 @@ if receipt.exists():
 
     r = read(receipt)
 
+    api['progress'](root, dt.date.fromisoformat(day), r['run'])
     rows = [
         event for event in events
         if event["run"] == r["run"]
@@ -222,6 +225,7 @@ if len(copies) == 1:
 
     b = read(folder / "verified.json")
 
+    check(api['fresh_backup'](b.get('verified_utc'), now), "Backup verified this maintenance day")
     print("BACKUP ID", b["id"])
     print("VERIFIED UTC", b.get("verified_utc"))
     print("TABLE COUNT", len(b["rows"]))

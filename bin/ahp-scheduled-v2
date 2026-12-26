@@ -6,7 +6,7 @@ d=h/'.local/state/ahp-pipeline'
 src=h/'.local/bin/ahp-pipeline'
 def check(ok,msg):
     if not ok: raise SystemExit(msg)
-check(hashlib.sha256(src.read_bytes()).hexdigest()=='c5b17d05dcd295340133bf07ace78458f9f9dbab3f0bb88e798aef7c4ca64be5','Pipeline changed')
+check(hashlib.sha256(src.read_bytes()).hexdigest()=='2d7134fc078802e764a15c3502d6b005b4c44e01466eafa86878b6f0f6ada93b','Pipeline changed')
 p=runpy.run_path(str(src))
 steps=p['STEPS']
 def day():
@@ -30,7 +30,11 @@ def locked(folder,worker,clock):
                 p['progress'](folder,date,json.loads(receipt.read_text())['run'])
                 print('SKIP',date)
                 return 0
-        run,done=p['progress'](folder,date)
+        run,done=p['progress'](folder,date,recover=True)
+        if done is None:
+            print('Recovered completed receipt',date)
+            if clock()==date: return 0
+            continue
         def emit(stage,status,**extra):
             row=dict(run=run,time=dt.datetime.now(dt.timezone.utc).isoformat(),
                      stage=stage,status=status,**extra)
@@ -59,8 +63,8 @@ def locked(folder,worker,clock):
                 emit('pipeline','FAIL',scope='all')
                 return 1
             done[s]='PASS'
-        p['checkpoint'](folder,date,run,done)
         emit('pipeline','PASS',scope='all')
+        p['checkpoint'](folder,date,run,done)
         if clock()==date: return 0
 if __name__=='__main__':
     sys.exit(execute(d,p['start'],day))

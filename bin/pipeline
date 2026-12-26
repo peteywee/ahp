@@ -27,7 +27,28 @@ def completed(folder, day):
             and bool(receipt.get('run')))
 
 
-def progress(folder, day, receipt_run=None):
+def fresh_backup(stamp, now):
+    try:
+        verified = dt.datetime.fromisoformat(stamp)
+        return (verified.tzinfo is not None and verified <= now
+                and due_day(verified) == due_day(now))
+    except (TypeError, ValueError, OverflowError):
+        return False
+
+def history(log):
+    with log.open('rb') as stream:
+        for line_no, raw in enumerate(stream, 1):
+            try:
+                row = json.loads(raw)
+                if (not raw.endswith(b'\n') or not isinstance(row, dict)
+                        or any(not isinstance(row.get(k), str) or not row[k]
+                               for k in ('run','stage','status','time'))):
+                    raise ValueError
+            except (ValueError, UnicodeError):
+                raise SystemExit(f'STOP invalid runs.jsonl line {line_no}, preserve log and inspect journal') from None
+            yield row
+
+def progress(folder, day, receipt_run=None, *, recover=False):
     """Replay one day's full runs. A partial job cannot settle an unknown outcome."""
     run, pending, done, final = None, None, {}, False
     def require(ok, why):
@@ -36,8 +57,8 @@ def progress(folder, day, receipt_run=None):
     log = folder/'runs.jsonl'
     if not log.exists() and receipt_run is None:
         return None, {}
-    for line in log.read_text().splitlines():
-        e = json.loads(line)
+    remaining = []
+    for e in history(log):
         stage, status = e['stage'], e['status']
         if stage == 'pipeline' and status == 'START':
             if e.get('day') != str(day) or e.get('scope') != 'all':
@@ -45,6 +66,7 @@ def progress(folder, day, receipt_run=None):
             if receipt_run is not None and e['run'] != receipt_run:
                 continue
             require(not pending, 'Unknown worker outcome before next run')
+            remaining = list(STEPS)
             run, done, final = e['run'], {}, False
             require(isinstance(run,str) and len(run)==32 and all(c in '0123456789abcdef' for c in run),
                     'Invalid run ID')
@@ -52,9 +74,19 @@ def progress(folder, day, receipt_run=None):
         if not run or e['run'] != run:
             continue
         if stage == 'pipeline':
-            final = status == 'PASS' and e.get('scope') == 'all'
+            require(not pending and not final and e.get('scope') == 'all'
+                    and status in ('PASS','FAIL','RESUME'), 'Invalid pipeline transition')
+            if status == 'RESUME':
+                remaining = [s for s in STEPS if s not in done]
+            elif status == 'PASS':
+                require(len(done) == len(STEPS), 'Incomplete pipeline history')
+                final = True
+            else:
+                remaining = []
             continue
-        require(stage in STEPS, 'Unknown worker')
+        require(not final and stage in STEPS, 'Unexpected worker')
+        if status in ('START','BLOCKED'):
+            require(remaining and stage == remaining.pop(0), 'Invalid worker order')
         final = False
         if status == 'START':
             require(not pending, 'Overlapping workers')
@@ -76,6 +108,9 @@ def progress(folder, day, receipt_run=None):
     if receipt_run is not None:
         require(run == receipt_run and final and done == dict.fromkeys(STEPS,'PASS'),
                 'Receipt does not match completed worker history')
+    if recover and final and receipt_run is None:
+        checkpoint(folder, day, run, done)
+        return run, None
     return run, done
 
 def checkpoint(folder, day, run_id, results):
@@ -139,9 +174,9 @@ def run(folder, worker=start, only=None, due=False, clock=lambda: dt.datetime.no
                 results[name] = 'PASS' if code == 0 else 'FAIL'
                 record(name,results[name],exit_code=code,seconds=round(time.monotonic()-before,3))
             ok = bool(results) and all(value == 'PASS' for value in results.values())
+            record('pipeline','PASS' if ok else 'FAIL',scope=only or 'all')
             if ok and only is None:
                 checkpoint(folder, day, run_id, results)
-            record('pipeline','PASS' if ok else 'FAIL',scope=only or 'all')
             if not (ok and due and due_day(clock()) > day):
                 return 0 if ok else 1
 

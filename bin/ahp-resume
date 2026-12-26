@@ -29,7 +29,7 @@ def need(ok, why):
 
 need(
     hashlib.sha256(script.read_bytes()).hexdigest()
-    == "c5b17d05dcd295340133bf07ace78458f9f9dbab3f0bb88e798aef7c4ca64be5",
+    == "2d7134fc078802e764a15c3502d6b005b4c44e01466eafa86878b6f0f6ada93b",
     "Installed pipeline differs from the tested version"
 )
 
@@ -160,7 +160,10 @@ if receipt.exists():
 # JOB 05 — RECONSTRUCT PREVIOUS PROGRESS
 # =========================================
 
-run, done = p['progress'](root, day)
+run, done = p['progress'](root, day, recover=True)
+if done is None:
+    print('Recovered completed receipt', day)
+    raise SystemExit(0)
 
 
 # =========================================
@@ -306,6 +309,12 @@ need(
 # JOB 12 — SAVE AND VERIFY FINAL RECEIPT
 # =========================================
 
+record(
+    "pipeline",
+    "PASS",
+    scope="all"
+)
+
 p["checkpoint"](
     root,
     day,
@@ -316,12 +325,6 @@ p["checkpoint"](
 need(
     p["completed"](root, day),
     "Receipt verification failed"
-)
-
-record(
-    "pipeline",
-    "PASS",
-    scope="all"
 )
 
 print()

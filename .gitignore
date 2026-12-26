@@ -34,3 +34,10 @@ __pycache__/
 **/park-source.json
 **/boundary-review.json
 **/snapshot-*/review.json
+
+# Private correspondence and local pipeline state
+*.[Ee][Mm][Ll]
+*.[Mm][Bb][Oo][Xx]
+**/ahp-evidence/
+**/ahp-pipeline/runs*.jsonl
+**/ahp-pipeline/completed.json

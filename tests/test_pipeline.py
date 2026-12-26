@@ -149,3 +149,49 @@ class ScheduledRecovery(unittest.TestCase):
         self.assertEqual(self.execute(),0)
         self.assertEqual(len(self.calls),4)
         self.assertEqual(stale.read_text(),'interrupted')
+
+    def test_out_of_order(self):
+        self.execute()
+        rows = self.log.read_text().splitlines(True)
+        rows[1:5] = rows[3:5] + rows[1:3]
+        self.log.write_text(''.join(rows))
+        with self.assertRaisesRegex(SystemExit, 'order'):
+            self.execute()
+        self.assertEqual(len(self.calls), 4)
+
+    def test_torn_log(self):
+        self.execute()
+        with self.log.open('a') as f:
+            f.write('{"run":')
+        before = self.log.read_bytes()
+        with self.assertRaisesRegex(SystemExit, 'runs.jsonl line 11'):
+            self.execute()
+        self.assertEqual(self.log.read_bytes(), before)
+
+    def test_commit_interruption(self):
+        from unittest.mock import patch
+        with patch.dict(self.runner['p'], checkpoint=lambda *args: (_ for _ in ()).throw(OSError('disk full'))):
+            with self.assertRaises(OSError):
+                self.execute()
+        self.assertFalse(self.receipt.exists())
+        self.assertEqual(json.loads(self.log.read_text().splitlines()[-1])['stage'], 'pipeline')
+        self.assertEqual(json.loads(self.log.read_text().splitlines()[-1])['status'], 'PASS')
+        self.assertEqual(self.execute(), 0)
+        self.assertEqual(self.execute(), 0)
+        self.assertEqual(len(self.calls), 4)
+
+    def test_legacy_incomplete_log(self):
+        self.execute()
+        self.log.write_text(''.join(self.log.read_text().splitlines(True)[:-1]))
+        with self.assertRaisesRegex(SystemExit, 'Receipt does not match'):
+            self.execute()
+
+    def test_backup_age(self):
+        dt = self.runner['dt']
+        now = dt.datetime.fromisoformat('2026-12-26T01:59:00-06:00')
+        fresh = self.runner['p']['fresh_backup']
+        self.assertTrue(fresh('2026-12-25T08:00:09Z', now))
+        for stamp in ('2020-01-01T08:00:09Z','2026-12-25T07:59:59Z',
+                      '2026-12-26T10:00:00Z',None,'bad','2026-12-25T12:00:00'):
+            self.assertFalse(fresh(stamp,now), stamp)
+        self.assertFalse(fresh('2026-12-25T08:00:09Z', now + dt.timedelta(minutes=1)))
