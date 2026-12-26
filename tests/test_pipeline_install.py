@@ -13,7 +13,9 @@ class Switch(unittest.TestCase):
             (repo/'bin').mkdir(parents=True)
             shutil.copytree(ROOT/'systemd',repo/'systemd')
             shutil.copytree(ROOT/'systemd',units,ignore=shutil.ignore_patterns('ahp-pipeline.*'))
-            shutil.copy(ROOT/'bin/pipeline',repo/'bin')
+            names = ['pipeline','ahp-scheduled-v2','ahp-resume','ahp-status']
+            for name in names:
+                shutil.copy(ROOT/'bin'/name,repo/'bin')
             env=dict(HOME=tmp,PATH=tmp+':/usr/bin:/bin',FAIL=str(fail),GIT_CONFIG_NOSYSTEM='1')
             def call(*args):
                 return subprocess.check_output(args,cwd=repo,env=env,text=True).strip()
@@ -34,6 +36,13 @@ esac
             cron.chmod(0o700)
             ret=subprocess.run(['bash',ROOT/'bin/enable-pipeline',call('git','rev-parse','HEAD')],cwd=repo,env=env,timeout=10)
             self.assertEqual(ret.returncode,fail)
+            for name in names:
+                dest = home/'.local/bin'/('ahp-pipeline' if name=='pipeline' else name)
+                self.assertEqual(dest.read_bytes(),(repo/'bin'/name).read_bytes())
+                self.assertTrue(os.access(dest,os.X_OK))
+            override = 'ahp-pipeline.service.d/60-resume.conf'
+            self.assertEqual((units/override).read_bytes(),(repo/'systemd'/override).read_bytes())
+            self.assertIn('/ahp-scheduled-v2',(units/override).read_text())
             log=(home/'log').read_text()
             old='ahp-backup.timer ahp-check.timer ahp-evidence.timer ahp-documents.timer'
             self.assertIn('disable --now '+old,log)

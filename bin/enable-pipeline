@@ -9,7 +9,7 @@ units="$HOME/.config/systemd/user"
 dest="$HOME/.local/bin/ahp-pipeline"
 tmp=$(mktemp -d)
 trap 'rm -rf -- "$tmp"' EXIT
-git archive "$rev" bin/pipeline systemd | tar -x -C "$tmp"
+git archive "$rev" bin/pipeline bin/ahp-{scheduled-v2,resume,status} systemd | tar -x -C "$tmp"
 "${ctl[@]}" show-environment >/dev/null
 if command -v crontab >/dev/null; then
     LC_ALL=C crontab -l >"$tmp/jobs" 2>"$tmp/error" || grep -q '^no crontab for ' "$tmp/error"
@@ -18,7 +18,10 @@ fi
 for unit in ahp-{backup,check,evidence,documents}.service ahp-evidence.service.d/30-boundary-review.conf; do
     cmp "$tmp/systemd/$unit" "$units/$unit"
 done
-for file in "$dest" "$units"/ahp-pipeline.{timer,service}; do
+override=ahp-pipeline.service.d/60-resume.conf
+extras=(ahp-scheduled-v2 ahp-resume ahp-status)
+[[ ! -L "$units/ahp-pipeline.service.d" ]]
+for file in "$units/$override" "$HOME"/.local/bin/ahp-{scheduled-v2,resume,status} "$dest" "$units"/ahp-pipeline.{timer,service}; do
     [[ ! -e "$file" && ! -L "$file" ]] || { echo "Review existing $file"; exit 1; }
 done
 old=()
@@ -31,6 +34,11 @@ for unit in ahp-{backup,check,evidence,documents}.timer; do
         *) echo "Review $unit $state/$enabled"; exit 1;;
     esac
 done
+for name in "${extras[@]}"; do
+    install -m 700 "$tmp/bin/$name" "$HOME/.local/bin/$name"
+done
+mkdir -p "$units/ahp-pipeline.service.d"
+install -m 600 "$tmp/systemd/$override" "$units/$override"
 install -m 700 "$tmp/bin/pipeline" "$dest"
 install -m 600 "$tmp"/systemd/ahp-pipeline.{timer,service} "$units/"
 "${ctl[@]}" daemon-reload
