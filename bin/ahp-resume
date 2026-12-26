@@ -117,7 +117,8 @@ for step in steps:
 
     need(
         state(unit, "ActiveState") == "inactive"
-        and state(unit, "UnitFileState") == "disabled",
+        and (state(unit, "LoadState") == "not-found"
+             or state(unit, "UnitFileState") == "disabled"),
         unit + " needs review"
     )
 

@@ -26,7 +26,9 @@ class Switch(unittest.TestCase):
             ctl.write_text("""#!/bin/bash
 echo "$@" >> "$HOME/log"
 case "$2" in
- show) if [[ $5 == ActiveState ]]; then echo active; else echo enabled; fi;;
+ show) if [[ $5 == LoadState ]]; then
+         if [[ $MISSING == 1 ]]; then echo not-found; else echo loaded; fi
+       elif [[ $5 == ActiveState ]]; then echo active; else echo enabled; fi;;
  start) exit "$FAIL";;
 esac
 """)
@@ -43,12 +45,26 @@ esac
             override = 'ahp-pipeline.service.d/60-resume.conf'
             self.assertEqual((units/override).read_bytes(),(repo/'systemd'/override).read_bytes())
             self.assertIn('/ahp-scheduled-v2',(units/override).read_text())
+            state=home/'.local/state/ahp-pipeline'
+            self.assertEqual(state.stat().st_mode & 0o777,0o700)
+            self.assertEqual((state/'runs.jsonl').read_bytes(),b'')
             log=(home/'log').read_text()
             old='ahp-backup.timer ahp-check.timer ahp-evidence.timer ahp-documents.timer'
             self.assertIn('disable --now '+old,log)
             if fail:
                 self.assertIn('enable --now '+old,log)
                 self.assertNotIn('enable --now ahp-pipeline.timer',log)
+                env['FAIL']='0'
+                env['MISSING']='1'
+                (state/'runs.jsonl').write_text('preserve')
+                call('bash',str(ROOT/'bin/enable-pipeline'),call('git','rev-parse','HEAD'))
+                self.assertEqual((state/'runs.jsonl').read_text(),'preserve')
+                self.assertIn('enable --now ahp-pipeline.timer',(home/'log').read_text())
+                (state/'runs.jsonl').unlink()
+                (state/'completed.json').write_text('{}')
+                with self.assertRaises(subprocess.CalledProcessError):
+                    call('bash',str(ROOT/'bin/enable-pipeline'),call('git','rev-parse','HEAD'))
+                self.assertFalse((state/'runs.jsonl').exists())
             else:
                 self.assertIn('enable --now ahp-pipeline.timer',log)
     def test_switch(self):

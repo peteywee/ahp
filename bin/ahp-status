@@ -118,7 +118,8 @@ for name in sorted(steps):
 
     check(
         prop(unit, "ActiveState") == "inactive"
-        and prop(unit, "UnitFileState") == "disabled",
+        and (prop(unit, "LoadState") == "not-found"
+             or prop(unit, "UnitFileState") == "disabled"),
         unit + " retired"
     )
 

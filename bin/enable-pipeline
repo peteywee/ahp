@@ -21,11 +21,23 @@ done
 override=ahp-pipeline.service.d/60-resume.conf
 extras=(ahp-scheduled-v2 ahp-resume ahp-status)
 [[ ! -L "$units/ahp-pipeline.service.d" ]]
+# A failed switch can leave verified files behind. Never overwrite a different one.
+declare -A material
+material["$dest"]="$tmp/bin/pipeline"
+material["$units/$override"]="$tmp/systemd/$override"
+for name in "${extras[@]}"; do material["$HOME/.local/bin/$name"]="$tmp/bin/$name"; done
+for name in ahp-pipeline.timer ahp-pipeline.service; do material["$units/$name"]="$tmp/systemd/$name"; done
 for file in "$units/$override" "$HOME"/.local/bin/ahp-{scheduled-v2,resume,status} "$dest" "$units"/ahp-pipeline.{timer,service}; do
-    [[ ! -e "$file" && ! -L "$file" ]] || { echo "Review existing $file"; exit 1; }
+    [[ ! -L "$file" ]] || exit 1
+    if [[ -e "$file" ]]; then
+        [[ -f "$file" && -O "$file" ]]
+        cmp "${material[$file]}" "$file" || { echo "Review existing $file"; exit 1; }
+        if [[ $file == "$HOME/.local/bin/"* ]]; then test -x "$file"; fi
+    fi
 done
 old=()
 for unit in ahp-{backup,check,evidence,documents}.timer; do
+    if [[ $("${ctl[@]}" show "$unit" -p LoadState --value) == not-found ]]; then continue; fi
     state=$("${ctl[@]}" show "$unit" -p ActiveState --value)
     enabled=$("${ctl[@]}" show "$unit" -p UnitFileState --value)
     case "$state/$enabled" in
@@ -34,13 +46,28 @@ for unit in ahp-{backup,check,evidence,documents}.timer; do
         *) echo "Review $unit $state/$enabled"; exit 1;;
     esac
 done
-for name in "${extras[@]}"; do
-    install -m 700 "$tmp/bin/$name" "$HOME/.local/bin/$name"
+state_dir="$HOME/.local/state/ahp-pipeline"
+[[ $(realpath -m "$state_dir") == "$state_dir" ]]
+mkdir -p "$state_dir" "$HOME/.local/bin" "$units/ahp-pipeline.service.d"
+[[ -O "$state_dir" && $(stat -c %a "$state_dir") == 700 ]]
+for entry in lock completed.json runs.jsonl; do
+    file="$state_dir/$entry"
+    [[ ! -L "$file" && ( ! -e "$file" || ( -f "$file" && -O "$file" ) ) ]]
 done
-mkdir -p "$units/ahp-pipeline.service.d"
-install -m 600 "$tmp/systemd/$override" "$units/$override"
-install -m 700 "$tmp/bin/pipeline" "$dest"
-install -m 600 "$tmp"/systemd/ahp-pipeline.{timer,service} "$units/"
+if [[ ! -e "$state_dir/runs.jsonl" ]]; then
+    [[ ! -e "$state_dir/completed.json" && ! -e "$state_dir/lock" && ! -e "$state_dir/runs.previous.jsonl" ]] ||
+        { echo "Existing state without history, inspect before retry" >&2; exit 1; }
+    (set -C; : > "$state_dir/runs.jsonl")
+fi
+for file in "${!material[@]}"; do
+    [[ ! -e "$file" ]] || continue
+    mode=600
+    if [[ $file == "$HOME/.local/bin/"* ]]; then mode=700; fi
+    staged=$(mktemp "${file%/*}/.ahp-install-XXXXXXXX")
+    install -m "$mode" "${material[$file]}" "$staged"
+    ln -T "$staged" "$file"
+    rm -- "$staged"
+done
 "${ctl[@]}" daemon-reload
 rollback() {
     trap - ERR INT TERM
