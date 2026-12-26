@@ -1,4 +1,4 @@
-# AHP safeguards · 2026-12-24
+# AHP safeguards · 2026-12-25
 
 Run from the Git checkout with the reviewed commit in rev.
 
@@ -14,8 +14,8 @@ Use pipefail. The short test lanes each have a 25-second limit. The full rehears
 
 Any failed or timed-out lane prevents the final PASS. Keep screening blocked and submissions disabled. This branch changes source code only. Existing Linux installations require a separate deployment.
 
-## Integration audit · 2026-12-24
+## Integration audit · 2026-12-25
 
-The runner now discovers the Python suite under tests in a temporary home. It requires the exact 68 test IDs in docs/test-inventory.txt and no skips. The 65 offline cases and 3 PostgreSQL import cases have separate time limits. Review changes to the inventory alongside test changes. The 21 tracker tests overlap with discovery. It verifies lock contention in separate processes and runs the evidence and geometry SQL fixtures in a separate PostGIS cluster. These are synthetic checks, not legal clearance.
+The runner discovers the Python suite under `tests` in a temporary home. It requires all 84 test IDs in `docs/test-inventory.txt` exactly once, with zero skips. The 81 repository tests and 3 PostgreSQL import tests have separate time limits. Review changes to the inventory alongside test changes. The 21 tracker tests overlap with discovery. It verifies lock contention in separate processes and runs the evidence and geometry SQL fixtures in a separate PostGIS cluster. These synthetic checks do not establish legal clearance.
 
 If all preliminary checks pass, allow at least 6 GiB free under ~/ahp (private temporary directory beside current, outside the source tree) for the full rehearsal. It uses the existing import-once staging function only, with a temporary home and no live cluster connections. CSV preparation and individual PostgreSQL calls have separate 24-second limits. The entire rehearsal can take more than a minute. It checks counts and hashes across 23 tables and rejects a deliberately damaged scratch backup. Temporary source extracts remain private. The test does not replace the daily backup or deploy new services.
