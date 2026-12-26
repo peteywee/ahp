@@ -1,0 +1,40 @@
+#!/bin/bash
+# 2026-12-24. Install only from the pinned revision. Never check out the branch.
+set -euo pipefail
+umask 077
+rev=${1:?Expected full commit SHA}
+[[ "$rev" =~ ^[a-f0-9]{40}$ && $(git rev-parse "$rev^{commit}") == "$rev" ]]
+systemctl --user show-environment >/dev/null
+command -v curl >/dev/null
+/usr/bin/python3 -IB -c 'from osgeo import ogr'
+base="$HOME/.local/share/ahp-evidence"
+units="$HOME/.config/systemd/user"
+mkdir -p "$base" "$units"
+hook=ahp-evidence.service.d/30-boundary-review.conf
+files=(bin/auto bin/boundary-review "systemd/$hook" bin/evidence-batch bin/audit-facilities systemd/ahp-evidence.service)
+if [[ ! -d "$base/$rev" ]]; then
+    tmp=$(mktemp -d "$base/setup-XXXXXXXX")
+    git archive "$rev" "${files[@]}" | tar -x -C "$tmp"
+    mv -T "$tmp" "$base/$rev"
+fi
+for f in "${files[@]}"; do
+    [[ $(git hash-object --no-filters "$base/$rev/$f") == $(git rev-parse "$rev:$f") ]]
+done
+/usr/bin/python3 -IB "$base/$rev/bin/evidence-batch" recover
+mkdir -p "$units/ahp-evidence.service.d"
+for unit in ahp-evidence.service "$hook"; do
+    if [[ -e "$units/$unit" || -L "$units/$unit" ]]; then
+        cmp -s "$base/$rev/systemd/$unit" "$units/$unit" || { echo "Different existing $unit"; exit 1; }
+    else
+        install -m 600 "$base/$rev/systemd/$unit" "$units/$unit"
+    fi
+done
+if [[ -L "$base/current" ]]; then
+    [[ $(readlink "$base/current") == "$base/"* ]]
+elif [[ -e "$base/current" ]]; then
+    exit 1
+fi
+ln -sfnT "$base/$rev" "$base/current"
+systemctl --user daemon-reload
+systemctl --user start ahp-evidence.service || { journalctl --user -u ahp-evidence.service --no-pager -n 15; exit 1; }
+/usr/bin/python3 -IB "$base/current/bin/evidence-batch" verify

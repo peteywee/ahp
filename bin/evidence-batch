@@ -1,0 +1,362 @@
+#!/usr/bin/python3
+"""Offline-first, private evidence staging. 2026-12-24. No database connection."""
+import argparse, concurrent.futures, csv, datetime, fcntl, hashlib, io, json, os
+import re, runpy, subprocess, tempfile, zipfile
+from collections import Counter, defaultdict
+from pathlib import Path
+from osgeo import ogr
+ogr.UseExceptions()
+
+ROOT=Path(__file__).resolve().parents[1]
+audit=runpy.run_path(str(ROOT/'bin/audit-facilities'))
+need=audit['require']
+SOURCE=audit['SOURCE']
+BASE=Path.home()/'.local/state/ahp-evidence'
+CITY='https://gis2.arlingtontx.gov/agsext2/rest/services/'
+TEA='https://services2.arcgis.com/5MVN2jsqIrNZD4tP/arcgis/rest/services/Schools_2024_to_2025/FeatureServer/0/query?geometry=-97.26%2C32.57%2C-97.01%2C32.86&geometryType=esriGeometryEnvelope&inSR=4326&spatialRel=esriSpatialRelIntersects'
+TX='https://data.texas.gov/resource/bc5r-88dy.json?%24select='
+COUNTY='&%24where=upper%28county%29%3D%27TARRANT%27'
+LAYERS={
+ 'parks':(CITY+'BaseMap/BaseMap/MapServer/15/query?where=1%3D1','OBJECTID,Name1,CartegraphID,Class1,Jurisdiction,last_edited_date'),
+ 'city8':(CITY+'OpenData/OD_Community/MapServer/8/query?where=1%3D1','OBJECTID,FacilityName,PropertyAddress,ImportDate,InspectionDate,EstablishmentType'),
+ 'city20':(CITY+'OpenData/OD_Community/MapServer/20/query?where=1%3D1','OBJECTID,CAMPNAME,DISTNAME,STREET,CITY'),
+ 'schools':(TEA,'ObjectID,USER_School_Number,USER_School_Name,USER_School_Site_City,USER_School_Site_Street_Address')}
+URLS={
+ 'private.zip':'https://nces.ed.gov/surveys/pss/zip/pss2324_pu_csv.zip',
+ 'ted.xlsx':'https://tealprod.tea.state.tx.us/Tea.AskTed.Web/Content/TSDFiles/TSD-2027-partial.xlsx',
+ 'care':TX+'operation_id%2Coperation_number%2Coperation_name%2Coperation_type%2Coperation_status%2Ctemporarily_closed%2Caddress_line%2Ccity%2Czipcode%2Ctotal_capacity%2Ccare_type'+COUNTY+'&%24limit=10000&%24order=operation_id',
+ 'count':TX+'count%28%2A%29'+COUNTY,
+ 'index':'https://www.arlingtontx.gov/Government/City-Government/City-Secretary/City-Charter-Code-of-Ordinances'}
+for key,(url,fields) in LAYERS.items():
+    URLS[key]=url+'&outFields='+fields.replace(',','%2C')+'&outSR=4326&f=geojson'
+    URLS[key+'ids']=url+'&returnIdsOnly=true&f=json'
+PINS={'private.zip':'b9c85d08071b9e85bca5678e56fc9d78da0af97774703e4f332775f58283f01f',
+      'ted.xlsx':'d4fa2505cd2bd0e972b2ccb9120eda378cc2c2b7057005f2ee0d151a275f14f3'}
+LEGAL={'miscellaneous_offenses_current.pdf':'73e815a7098cb859e33a312f662559b753e583ea5702b50a013f50d800df2ffc',
+       'udc_current_v8.pdf':'c3697c21682ae46b96a9316a29ad7fc40758ce65872545457c0efa81577d5c63',
+       'udc_pending_26_019.pdf':'f2ca2406e77f803235381326ecc8e4707b0575e6aea85263a286cc8dd9aa48d4'}
+def digest(p):
+    with p.open('rb') as f:
+        return hashlib.file_digest(f,'sha256').hexdigest()
+
+def read(p):
+    return json.loads(p.read_bytes())
+
+def now():
+    return datetime.datetime.now(datetime.timezone.utc).isoformat()
+
+def write(p,value):
+    with tempfile.NamedTemporaryFile('w',dir=p.parent,delete=False) as f:
+        json.dump(value,f,sort_keys=True,indent=2,allow_nan=False)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(f.name,p)
+
+def snapshot(info):
+    need(set(info['files'])==set(URLS)|{'review.json'},'Bad source inventory')
+    stamp=hashlib.sha256(json.dumps(info['files'],sort_keys=True).encode()).hexdigest()
+    need(info['snapshot']=='snapshot-'+stamp and info['urls']==URLS,'Bad snapshot identity')
+    d=BASE/info['snapshot']
+    need(d.is_dir() and not d.is_symlink(),'Missing private snapshot')
+    return d
+
+def index_links(html):
+    links=sorted(set(re.findall(r'href="([^"]*city-code-of-ordinances/[^"]+\.pdf)"',html,re.I)))
+    data='\n'.join(links).encode()
+    need(hashlib.sha256(data).hexdigest()=='03a904edfb337acbbe8cfc0c32cde29143629c86be42f2885433f125bedd1d11',
+         'Review City index changes')
+    return data
+
+def fetch(d,k):
+    target=d/k
+    if k in PINS and (BASE/'latest.json').exists():
+        prev=snapshot(read(BASE/'latest.json'))/k
+        if prev.is_file() and digest(prev)==PINS[k]:
+            target.write_bytes(prev.read_bytes())
+            return
+    subprocess.run(['curl','-q','-fsS','--proto','=https','--max-time','18',
+                    '--max-filesize','15000000','-o',str(target),URLS[k]],check=True,timeout=21)
+
+    if k=='index':
+        target.write_bytes(index_links(target.read_text()))
+
+def check_ids(features,ids,key):
+    observed=[f['id'] for f in features]
+    need(all(type(x) is int and x>=0 for x in observed+ids),'Invalid source ID')
+    need(len(observed)==len(ids)==len(set(ids))>0 and set(observed)==set(ids),key+' ID drift')
+    need(all(f['id']==f['properties'][key] for f in features),'ID mismatch')
+
+def layer(d,key):
+    obj=read(d/key)
+    ids=read(d/(key+'ids'))
+    need(not obj.get('exceededTransferLimit') and not ids.get('exceededTransferLimit')
+         and obj.get('type')=='FeatureCollection','Truncated '+key)
+    need('crs' not in obj or obj['crs']['properties']['name']=='EPSG:4326','Unexpected CRS')
+    features=obj['features']
+    check_ids(features,ids['objectIds'],LAYERS[key][1].split(',')[0])
+    required={'parks':['Name1','CartegraphID'],'city20':['CAMPNAME','STREET'],
+              'city8':['FacilityName','PropertyAddress','EstablishmentType'],
+              'schools':['USER_School_Number','USER_School_Name','USER_School_Site_Street_Address']}
+    out=[]
+    for f in features:
+        need(all(norm(f['properties'].get(field)) for field in required[key]),key+' incomplete identity')
+        g=f['geometry']
+        need(g and g['type'] in (('Polygon','MultiPolygon') if key=='parks' else ('Point',)),key+' type')
+        shape=ogr.CreateGeometryFromJson(json.dumps(g))
+        need(shape and not shape.IsEmpty() and shape.IsValid(),key+' invalid geometry')
+        a,b,c,e=shape.GetEnvelope()
+        need(-99<a<=b<-95 and 31<c<=e<34,key+' region/CRS')
+        out.append((f['id'],f['properties'],shape))
+    return out
+
+def directory(path):
+    ds=ogr.Open(str(path))
+    district=None
+    result={}
+    for r in ds.GetLayerByName('District and Charter Directory'):
+        if r[2]:
+            district=r[2].replace('-','')
+        if r[3] and re.fullmatch('[0-9]{3}',r[3]):
+            key=district+r[3]
+            need(len(key)==9 and key not in result,'Campus ID conflict')
+            result[key]=r[0]
+    need(len(result)==9640,'Directory format changed')
+    return result
+
+def private(path):
+    with zipfile.ZipFile(path) as z:
+        with z.open('pss2324_pu.csv') as f:
+            rows=csv.DictReader(io.TextIOWrapper(f,encoding='cp1252'))
+            seen=set()
+            local={}
+            for r in rows:
+                k=r['PPIN']
+                need(k and k not in seen,'Duplicate PSS ID')
+                seen.add(k)
+                if (r['PL_STABB']=='TX' and r['PL_CIT'].upper()=='ARLINGTON') or (
+                    r['PSTABB']=='TX' and r['PCITY'].upper()=='ARLINGTON'):
+                    local[k]=[r['PINST'],'location' if r['PL_STABB']=='TX' and r['PL_CIT'].upper()=='ARLINGTON' else 'mail_only']
+    need(len(seen)==22510,'PSS count drift')
+    return local
+
+def norm(s):
+    return ' '.join((s or '').upper().split())
+
+def childcare(d):
+    rows=read(d/'care')
+    need(0<len(rows)==int(read(d/'count')[0]['count'])==len({r['operation_id'] for r in rows})
+         and all(r['operation_id'] for r in rows),'HHSC count or ID drift')
+    need(len({r.get('operation_number') for r in rows})==len(rows)
+         and all(norm(r.get('operation_number')) for r in rows),'Missing or duplicate operation number')
+    allowed={'Licensed Center','Registered Child-Care Home','Listed Family Home','Licensed Child-Care Home'}
+    need(all(r['operation_type'] in allowed|{'Child Placing Agency','General Residential Operation'}
+             for r in rows),'Review new HHSC type')
+    ops=[r for r in rows if r['operation_type'] in allowed]
+    idx=defaultdict(list)
+    for r in ops:
+        if norm(r.get('city'))=='ARLINGTON' and norm(r.get('address_line')):
+            idx[norm(r['address_line'])].append(r)
+    need(all(norm(r.get('city')) and norm(r.get('operation_name')) and norm(r.get('address_line'))
+             and r.get('operation_status') in {'Y','N'} and r.get('temporarily_closed') in {'YES','NO'}
+             for r in ops),'Incomplete operation status or address')
+    return rows,ops,idx
+
+def care_relation(row,idx):
+    leads=idx.get(norm(row.get('addr')),[])
+    status='NO_EXACT_ADDRESS'
+    if len(leads)>1:
+        status='MULTIPLE'
+    elif leads:
+        x=leads[0]
+        if x.get('operation_status')!='Y' or x.get('temporarily_closed')!='NO':
+            status='STATUS_REVIEW'
+        elif not norm(row['name']) or norm(row['name'])!=norm(x.get('operation_name')):
+            status='NAME_REVIEW'
+        elif row.get('sub')!=x.get('operation_type'):
+            status='TYPE_REVIEW'
+        else:
+            status='EXACT_LEAD'
+    return status,[r['operation_id'] for r in leads]
+
+def build(d):
+    for k,h in PINS.items():
+        need(digest(d/k)==h,'Review new edition '+k)
+    for k,h in LEGAL.items():
+        need(digest(SOURCE/'source_inputs/screening/legal'/k)==h,'Legal file changed')
+    page=(d/'index').read_text()
+    need(digest(d/'index')=='03a904edfb337acbbe8cfc0c32cde29143629c86be42f2885433f125bedd1d11','Index drift')
+    for link in ('v/3/city-secretary/documents/city-code-of-ordinances/miscellaneous-offenses-chapter.pdf',
+                 'v/8/city-secretary/documents/city-code-of-ordinances/unified-development-code-chapter.pdf',
+                 'unified-development-code-ord.-26-019.pdf'):
+        need(link in page,'City index changed')
+    old,_,scope=audit['inputs'](SOURCE)
+    layers={k:layer(d,k) for k in LAYERS}
+    all_ops,ops,idx=childcare(d)
+    ted=directory(d/'ted.xlsx')
+    pss=private(d/'private.zip')
+    schools={}
+    for oid,p,g in layers['schools']:
+        key=p['USER_School_Number'].lstrip("'")
+        need(re.fullmatch('[0-9]{9}',key) and key not in schools,'TEA ID drift')
+        schools[key]=dict(object_id=oid,scope=scope(g.GetX(),g.GetY()),directory=key in ted,
+                          same_name=key in ted and norm(ted[key])==norm(p['USER_School_Name']))
+    campus={}
+    for oid,p,g in layers['city20']:
+        leads=[r['USER_School_Number'].lstrip("'") for _,r,_ in layers['schools']
+               if norm(p['CAMPNAME']) and norm(p['CAMPNAME'])==norm(r['USER_School_Name'])
+               and norm(p['STREET']) and norm(p['STREET'])==norm(r['USER_School_Site_Street_Address'])]
+        campus[oid]=leads
+    citycare={str(i):[x['operation_id'] for x in idx.get(norm(p.get('PropertyAddress')),[])]
+              for i,p,g in layers['city8']}
+    review=[]
+    for i,r in enumerate(old,1):
+        rec=dict(id='v06-point-'+str(i),kind=r['type'],decision='REVIEW_REQUIRED')
+        if r['type']=='park':
+            point=ogr.Geometry(ogr.wkbPoint)
+            point.AddPoint_2D(r['lng'],r['lat'])
+            rec['interior']=[j for j,p,g in layers['parks'] if g.Contains(point)]
+            rec['edge']=[j for j,p,g in layers['parks'] if g.Touches(point)]
+        elif r['type']=='daycare':
+            rec['relation'],rec['leads']=care_relation(r,idx)
+        else:
+            need(r['type']=='school','Unknown source type')
+            rec['name_leads']=[j for j,p,g in layers['city20'] if norm(r['name'])==norm(p['CAMPNAME'])]
+        review.append(rec)
+    parks=[x for x in review if x['kind']=='park']
+    schools_inside={k:v for k,v in schools.items() if v['scope']=='inside'}
+    used=[x['leads'][0] for x in review if x.get('relation')=='EXACT_LEAD']
+    need(len(used)==len(set(used)),'Reused HHSC operation ID')
+    campus_ids=[v[0] for v in campus.values() if len(v)==1]
+    need(len(campus_ids)==len(set(campus_ids)),'Reused campus ID')
+    summary=dict(city_tea_unique_name_address=len(campus_ids),
+        city_tea_directory_ids=sum(k in ted for k in campus_ids),
+        city_childcare_distinct_operations=len({x for g in citycare.values() for x in g}),
+        source_counts={k:len(v) for k,v in layers.items()},
+        tea_inside=len(schools_inside),tea_inside_directory_ids=sum(v['directory'] for v in schools_inside.values()),
+        tea_inside_same_name=sum(v['same_name'] for v in schools_inside.values()),
+        private_leads=Counter(v[1] for v in pss.values()),
+        school_city_exact_names=sum(bool(x.get('name_leads')) for x in review),
+        hhsc_total=len(all_ops),hhsc_child_types=len(ops),
+        hhsc_arlington=sum(norm(r.get('city'))=='ARLINGTON' for r in ops),
+        city_childcare_with_address_leads=sum(bool(v) for v in citycare.values()),
+        childcare=Counter(x['relation'] for x in review if x['kind']=='daycare'),
+        park_point_interiors=Counter(len(x['interior']) for x in parks),
+        park_edge_points=sum(bool(x['edge']) for x in parks),
+        distinct_park_polygons_linked=len({j for x in parks for j in x['interior']}),
+        official_map='NOT_ACQUIRED',official_confirmation='PENDING',premises_approved=0,
+        screening='BLOCKED',historical_records=len(review))
+    return dict(summary=summary,review=review,city_school_leads=campus,public_schools=schools,private_schools=pss,city_care=citycare)
+
+def roster(folder):
+    # Equal totals do not detect a replaced source ID.
+    return {**{k:sorted(x['id'] for x in read(folder/k)['features']) for k in LAYERS},
+            'HHSC':sorted(x['operation_id'] for x in read(folder/'care')),
+            'campus':sorted(x['properties']['USER_School_Number'] for x in read(folder/'schools')['features']),
+            'park':sorted(x['properties']['CartegraphID'] for x in read(folder/'parks')['features'])}
+
+def verify_inputs(info):
+    d=snapshot(info)
+    for k,h in info['files'].items():
+        need(not (d/k).is_symlink() and digest(d/k)==h,'Changed '+k)
+    return d
+
+def local_inputs(repair):
+    """Check evidence and boundary-review dependencies before staging or activation."""
+    auto=runpy.run_path(str(ROOT/'bin/auto'))
+    need(SOURCE==auto['SOURCE'],'Source directory mismatch')
+    need(not SOURCE.is_symlink() and not SOURCE.parent.is_symlink(),'Linked source root')
+    manifest=SOURCE/'MANIFEST.json'
+    need(not manifest.is_symlink() and manifest.is_file(),'Missing or linked source manifest')
+    files=json.loads(audit['checked'](manifest,auto['PIN']))['files']
+    pins={r['path']:r['sha256'] for r in files}
+    names=['source_inputs/screening/legal/'+k for k in LEGAL]
+    names.append('out/screening/facility-parcel-candidates.csv')
+    prefix='source_inputs/housing/'
+    index=prefix+'city_parcels_reconciliation.json'
+    names.extend(['data/facilities.json','data/arlington-boundary.geojson',
+                  'out/housing/source-record-dispositions.csv',index])
+    pages={k for k in pins if re.fullmatch(r'source_inputs/housing/city_parcels_page_[0-9]+[.]json',k)}
+    need(pages and len(pins)==len(files),'Missing parcel pages or duplicate manifest entries')
+    names.extend(sorted(pages))
+    def inspect():
+        missing={}
+        for name in names:
+            path=SOURCE/name
+            need(name in pins,'Unpinned evidence: '+name)
+            for parent in path.relative_to(SOURCE).parents:
+                if parent!=Path('.'):
+                    folder=SOURCE/parent
+                    need(not folder.is_symlink() and
+                         (not os.path.lexists(folder) or folder.is_dir()),
+                         'Unsafe evidence directory: '+str(folder))
+            need(not path.is_symlink(),'Unexpected evidence link: '+name)
+            if not os.path.lexists(path):
+                missing[name]=pins[name]
+            else:
+                need(path.is_file() and digest(path)==pins[name],
+                     'Existing evidence differs, left untouched: '+name)
+        return missing
+    missing=inspect()
+    if missing:
+        need(repair,'Missing evidence inputs: '+str(list(missing)))
+        auto['restore'](dict(missing))
+        need(not inspect(),'Incomplete evidence recovery')
+    listed=[prefix+r['path'] for r in json.loads(
+        audit['checked'](SOURCE/index,pins[index]))['pages']]
+    need(len(listed)==len(pages) and set(listed)==pages,'Parcel index mismatch')
+    return len(missing)
+
+def main():
+    os.umask(0o077)
+    parser=argparse.ArgumentParser()
+    parser.add_argument('action',choices=['refresh','verify','recover'])
+    mode=parser.parse_args().action
+    BASE.mkdir(mode=0o700,parents=True,exist_ok=True)
+    st=BASE.stat()
+    need(not BASE.is_symlink() and st.st_uid==os.getuid()!=0 and not st.st_mode&0o077,'Private owner required')
+    with (BASE/'lock').open('a') as lock:
+        fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        restored=local_inputs(mode!='verify')
+        if mode=='recover':
+            print('LOCAL EVIDENCE PASS | restored',restored)
+            return
+        pointer=BASE/'latest.json'
+        if mode=='verify':
+            info=read(pointer)
+            d=verify_inputs(info)
+            result=build(d)
+            need(json.loads(json.dumps(result))==read(d/'review.json'),'Replay mismatch')
+        else:
+            stamp=now()
+            with tempfile.TemporaryDirectory(dir=BASE) as tmp:
+                d=Path(tmp)/'data'
+                d.mkdir()
+                with concurrent.futures.ThreadPoolExecutor(max_workers=len(URLS)) as pool:
+                    list(pool.map(lambda k: fetch(d,k),URLS))
+                result=build(d)
+                if pointer.exists():
+                    old=read(pointer)
+                    prior=verify_inputs(old)
+                    need(roster(prior)==roster(d),'Agency roster changed. Review new or retired IDs.')
+                    before=read(prior/'review.json')['summary']
+                    keys=['hhsc_total','hhsc_arlington','source_counts']
+                    need(all(result['summary'][k]==before[k] for k in keys),
+                         'Source totals changed. Preserve the prior snapshot pending review.')
+                write(d/'review.json',result)
+                files={k:digest(d/k) for k in [*URLS,'review.json']}
+                label='snapshot-'+hashlib.sha256(json.dumps(files,sort_keys=True).encode()).hexdigest()
+                info=dict(snapshot=label,files=files,urls=URLS,started_utc=stamp,completed_utc=now())
+                if not (BASE/label).exists():
+                    need(len(list(BASE.glob('snapshot-*')))<8,'Local evidence limit reached. Review archived editions.')
+                    write(d/'receipt.json',info)
+                    d.rename(BASE/label)
+                else:
+                    need(all(digest(BASE/label/k)==v for k,v in files.items()),'Conflicting cache')
+                staged=snapshot(info)
+                need(all(digest(staged/k)==h for k,h in files.items()),'Snapshot checksum mismatch')
+                need(json.loads(json.dumps(build(staged)))==read(staged/'review.json'),'Replay mismatch')
+                write(pointer,info)
+        print(mode,'PASS',info['completed_utc'],json.dumps(result['summary'],sort_keys=True))
+
+if __name__=='__main__':
+    main()

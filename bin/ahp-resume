@@ -1,0 +1,337 @@
+#!/usr/bin/python3
+
+import datetime as dt
+import fcntl
+import hashlib
+import json
+import os
+import runpy
+import subprocess
+import time
+import uuid
+from pathlib import Path
+
+os.umask(0o077)
+
+home = Path.home()
+root = home / ".local/state/ahp-pipeline"
+script = home / ".local/bin/ahp-pipeline"
+
+
+# =========================================
+# JOB 01 — VALIDATE INSTALLED PIPELINE
+# =========================================
+
+def need(ok, why):
+    if not ok:
+        raise SystemExit("STOP  " + why)
+
+
+need(
+    hashlib.sha256(script.read_bytes()).hexdigest()
+    == "2d7134fc078802e764a15c3502d6b005b4c44e01466eafa86878b6f0f6ada93b",
+    "Installed pipeline differs from the tested version"
+)
+
+p = runpy.run_path(str(script))
+steps = p["STEPS"]
+
+need(
+    root.is_dir()
+    and not root.is_symlink()
+    and root.stat().st_uid == os.getuid()
+    and not root.stat().st_mode & 0o077,
+    "Check private state directory"
+)
+
+
+# =========================================
+# JOB 02 — PREVENT OVERLAPPING EXECUTION
+# =========================================
+
+lock = (root / "lock").open("a")
+
+try:
+    fcntl.flock(
+        lock,
+        fcntl.LOCK_EX | fcntl.LOCK_NB
+    )
+except BlockingIOError:
+    raise SystemExit("BUSY  Pipeline already running")
+
+
+def today():
+    return p["due_day"](
+        dt.datetime.now(dt.timezone.utc)
+    )
+
+
+def ctl(*args):
+    return subprocess.check_output(
+        ["systemctl", "--user", *args],
+        text=True,
+        timeout=8
+    ).strip()
+
+
+def state(unit, prop):
+    return ctl(
+        "show",
+        "ahp-" + unit,
+        "-p",
+        prop,
+        "--value"
+    )
+
+
+day = today()
+
+print()
+print("AHP MAINTENANCE DAY", day)
+print("TIME ZONE America/Chicago")
+print()
+
+
+# =========================================
+# JOB 03 — VERIFY TIMER AND WATCHERS
+# =========================================
+
+for unit in [
+    "pipeline.timer",
+    "requests.path",
+    "track.path",
+    "replies.path"
+]:
+    need(
+        state(unit, "ActiveState") == "active",
+        unit + " inactive"
+    )
+
+need(
+    state("pipeline.timer", "UnitFileState") == "enabled",
+    "Master timer disabled"
+)
+
+for step in steps:
+    unit = step + ".timer"
+
+    need(
+        state(unit, "ActiveState") == "inactive"
+        and (state(unit, "LoadState") == "not-found"
+             or state(unit, "UnitFileState") == "disabled"),
+        unit + " needs review"
+    )
+
+print("PASS  Timer and watchers")
+
+
+# =========================================
+# JOB 04 — CHECK DAILY COMPLETION RECEIPT
+# =========================================
+
+receipt = root / "completed.json"
+
+if receipt.exists():
+    last = dt.date.fromisoformat(
+        json.loads(receipt.read_text())["day"]
+    )
+
+    need(
+        last <= day,
+        "Future receipt, check clock"
+    )
+
+    if last == day:
+        need(
+            p["completed"](root, day),
+            "Invalid daily receipt"
+        )
+
+        p['progress'](root, day, json.loads(receipt.read_text())['run'])
+        for step in steps:
+            print("SKIP ", step)
+
+        print()
+        print("DONE  Daily receipt already verified")
+        raise SystemExit(0)
+
+
+# =========================================
+# JOB 05 — RECONSTRUCT PREVIOUS PROGRESS
+# =========================================
+
+run, done = p['progress'](root, day, recover=True)
+if done is None:
+    print('Recovered completed receipt', day)
+    raise SystemExit(0)
+
+
+# =========================================
+# JOB 06 — DURABLE CHECKPOINT LOGGING
+# =========================================
+
+def record(stage, status, **extra):
+
+    row = dict(
+        run=run,
+        time=dt.datetime.now(dt.timezone.utc).isoformat(),
+        stage=stage,
+        status=status,
+        **extra
+    )
+
+    with (root / "runs.jsonl").open("a") as log:
+
+        print(
+            json.dumps(row),
+            file=log,
+            flush=True
+        )
+
+        os.fsync(log.fileno())
+
+    print(status, stage, flush=True)
+
+
+if not run:
+
+    run = uuid.uuid4().hex
+
+    record(
+        "pipeline",
+        "START",
+        day=str(day),
+        scope="all"
+    )
+
+else:
+
+    record(
+        "pipeline",
+        "RESUME",
+        day=str(day),
+        scope="all"
+    )
+
+
+# =========================================
+# JOB 07 — DATABASE BACKUP
+# JOB 08 — DATABASE REHEARSAL
+# JOB 09 — EVIDENCE REFRESH
+# JOB 10 — DOCUMENT RETRIEVAL
+# =========================================
+
+for step in steps:
+
+    if step in done:
+        print("SKIP ", step)
+        continue
+
+    need(
+        today() == day,
+        "Maintenance day changed, rerun"
+    )
+
+    need(
+        state(step + ".service", "ActiveState")
+        in ("inactive", "failed"),
+        step + " busy"
+    )
+
+    record(step, "START")
+
+    start = time.monotonic()
+
+    job = subprocess.Popen([
+        "systemctl",
+        "--user",
+        "start",
+        "ahp-" + step + ".service"
+    ])
+
+    while True:
+
+        try:
+            rc = job.wait(timeout=20)
+            break
+
+        except subprocess.TimeoutExpired:
+
+            elapsed = time.monotonic() - start
+
+            print(
+                "RUNNING",
+                step,
+                round(elapsed),
+                "seconds",
+                flush=True
+            )
+
+            need(
+                elapsed < 600,
+                "Worker timeout, check journal"
+            )
+
+    record(
+        step,
+        "PASS" if rc == 0 else "FAIL",
+        exit_code=rc,
+        seconds=round(time.monotonic() - start, 3)
+    )
+
+    if rc:
+
+        record(
+            "pipeline",
+            "FAIL",
+            scope="all"
+        )
+
+        raise SystemExit(
+            "STOP  Check ahp-" + step +
+            ".service before retry"
+        )
+
+    done[step] = "PASS"
+
+
+# =========================================
+# JOB 11 — RECONCILE ALL RESULTS
+# =========================================
+
+need(
+    done == dict.fromkeys(steps, "PASS"),
+    "Incomplete batch"
+)
+
+
+# =========================================
+# JOB 12 — SAVE AND VERIFY FINAL RECEIPT
+# =========================================
+
+record(
+    "pipeline",
+    "PASS",
+    scope="all"
+)
+
+p["checkpoint"](
+    root,
+    day,
+    run,
+    done
+)
+
+need(
+    p["completed"](root, day),
+    "Receipt verification failed"
+)
+
+print()
+print("========================================")
+print(" ALL JOBS COMPLETE")
+print("========================================")
+print("DAY", day)
+print("RUN", run)
+print("RECEIPT", root / "completed.json")
+print("DONE")

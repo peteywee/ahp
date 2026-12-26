@@ -1,6 +1,6 @@
 # Offline checks for the import rehearsal
 
-Updated 2026-12-24 CT. Run as the Linux user who owns the consolidated release at `~/ahp/current`. Use the Debian 13 dependencies described in the README and python3-gdal. Reserve at least 2 GiB on the state filesystem. Keep the existing release and the permanent database separate.
+Updated 2026-12-25 CT. Run as the Linux user who owns the consolidated release at `~/ahp/current`. Use the Debian 13 dependencies described in the README and python3-gdal. Reserve at least 2 GiB on the state filesystem. Keep the existing release and the permanent database separate.
 
 ## Enable once
 
@@ -11,7 +11,7 @@ rev=$(git rev-parse HEAD) &&
 git show "$rev:bin/enable-auto" | bash -s -- "$rev"
 ```
 
-The first check runs immediately. The user systemd timer checks at startup and roughly hourly while Linux is active. If no user manager is available, an active cron daemon with crontab support can run the same check at daemon startup and minute 17 of each hour. With neither scheduler available the installer attempts one check and returns exit 2 if it succeeds. No wakeups or cloud jobs. No automatic Git pulls, GIS downloads, reporting to third parties, persistent connections or database promotions.
+The installer runs an immediate offline check. The daily pipeline handles scheduling. No automatic Git pulls or database promotions.
 
 ## Inspect or repeat
 
@@ -27,7 +27,7 @@ Private results live in `~/.local/state/ahp-check`. The atomic latest.json recor
 
 ## Disable
 
-For systemd run `systemctl --user disable --now ahp-check.timer`. For cron use `crontab -e` and remove only the two lines ending in `# ahp-auto`. Disabling future checks leaves the local command, receipts and database intact.
+See [pipeline scheduling](pipeline.md) for how to pause all scheduled jobs.
 
 ## Verification
 
@@ -37,6 +37,6 @@ Debian amd64 completed all 35 schema checks and the full 220,093-row disposable 
 
 Starting 2026-12-24, check and run preflight the pinned manifest and all existing rehearsal inputs. When a required file is absent, the runner searches for arlington-public-data-v0.6.0-2026-12-23.zip in ~/projects/arlington-public-data-v0.2.0, ~/projects and ~/ahp. It requires the original archive SHA-256 and every recovered member hash. Missing inputs are staged on the same filesystem and installed with no replacement. A changed existing file blocks the preflight. A successful restoration forces a new rehearsal. Status never writes project inputs.
 
-The original archive, permanent database and Git checkout stay untouched. Stop the timer before deliberately removing pinned inputs. Run the four offline recovery tests with /usr/bin/python3 -B -m unittest discover -s tests -v.
+The original archive, permanent database and Git checkout stay untouched. Stop the timer before deliberately removing pinned inputs. From the reviewed checkout, run just the five recovery tests with `/usr/bin/python3 -B -m unittest discover -s tests -p 'test_recovery.py' -v`. For the full release checks, follow [AHP safeguards](safeguards.md).
 
 A disposable copy of the pinned v0.6 release reproduced the missing inventory. Recovery restored the exact 54,539,904-byte file and verified every pinned input. Recheck the ARM64 host after installing this revision.

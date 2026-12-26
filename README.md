@@ -36,15 +36,15 @@ Repeat setup checks the original SQL fingerprints and live server. The test comm
 
 Keep original data, maps, archives, local receipts and personal information outside this public repository.
 
-[Automate the offline rehearsal](docs/automation.md) to validate the local release at Linux startup and hourly.
+[Automate the offline rehearsal](docs/automation.md) to validate the local release in the [daily pipeline](docs/pipeline.md).
 
 [Permanent storage and recovery](docs/storage.md) adds a pre-import restore drill and an empty-host upgrade. No existing records are loaded into the host.
 
 
 ## First import
 
-[One-time guarded import](docs/first-import.md) is an explicit maintenance command. It handles either the initial 16-table host or the upgraded empty 23-table host. It includes the pre-import checks. The hourly timer remains a disposable rehearsal only. After a permanent load, do not run the empty-host upgrade again.
+[One-time guarded import](docs/first-import.md) is an explicit maintenance command. It handles either the initial 16-table host or the upgraded empty 23-table host. It includes the pre-import checks. The offline check remains a disposable rehearsal only. After a permanent load, do not run the empty-host upgrade again.
 
 ## After import · 2026-12-24
 
-[Enable daily backups and restore checks](docs/backups.md) separately on the Linux host. [The site plan](docs/frontend-plan.md) records future interface requirements. Screening and site deployment remain pending.
+[Enable daily backups and restore checks](docs/backups.md) as a local pipeline worker. [The site plan](docs/frontend-plan.md) records future interface requirements. Screening and site deployment remain pending.

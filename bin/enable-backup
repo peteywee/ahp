@@ -10,7 +10,7 @@ release="$base/$sha"
 command="$HOME/.local/bin/ahp-backup"
 units="$HOME/.config/systemd/user"
 mkdir -p "$base" "$HOME/.local/bin" "$units"
-files=(bin/backup bin/storage docs/lab-test.json docs/storage-drill.json systemd/ahp-backup.{timer,service})
+files=(bin/backup bin/storage docs/lab-test.json docs/storage-drill.json systemd/ahp-backup.service)
 if [[ ! -d "$release" ]]; then
     temp=$(mktemp -d "$base/install-XXXXXXXX")
     git archive "$sha" "${files[@]}" | tar -x -C "$temp"
@@ -27,7 +27,7 @@ elif [[ -e "$command" || -L "$command" ]]; then
 else
     ln -s "$release/bin/backup" "$command"
 fi
-for unit in ahp-backup.service ahp-backup.timer; do
+for unit in ahp-backup.service; do
     if [[ -e "$units/$unit" || -L "$units/$unit" ]]; then
         cmp -s "$release/systemd/$unit" "$units/$unit" || { echo "Existing $unit differs" >&2; exit 1; }
     else
@@ -35,8 +35,5 @@ for unit in ahp-backup.service ahp-backup.timer; do
     fi
 done
 systemctl --user daemon-reload
-systemctl --user enable --now ahp-backup.timer
 systemctl --user start ahp-backup.service || { "$command" status; exit 1; }
-systemctl --user is-active ahp-backup.timer
-systemctl --user list-timers ahp-backup.timer --no-pager
 "$command" status

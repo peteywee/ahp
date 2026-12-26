@@ -1,0 +1,336 @@
+#!/usr/bin/python3 -I
+
+import datetime as dt
+import hashlib
+import runpy
+import json
+import subprocess
+import sys
+
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+home = Path.home()
+state = home / ".local/state"
+root = state / "ahp-pipeline"
+
+now = dt.datetime.now(ZoneInfo("America/Chicago"))
+
+day = str(
+    now.date() - dt.timedelta(days=int(now.hour < 2))
+)
+
+steps = {
+    "backup",
+    "check",
+    "evidence",
+    "documents"
+}
+
+issues = []
+
+
+def run(*args):
+    return subprocess.check_output(
+        args,
+        text=True,
+        timeout=5
+    ).strip()
+
+
+def read(path):
+    return json.loads(path.read_bytes())
+
+
+def sha(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def check(ok, label):
+    print("PASS" if ok else "REVIEW", label)
+
+    if not ok:
+        issues.append(label)
+
+
+def section(name):
+    print()
+    print("=" * 48)
+    print(name)
+    print("=" * 48)
+
+
+def prop(unit, key):
+    return run(
+        "systemctl",
+        "--user",
+        "show",
+        "ahp-" + unit,
+        "-p",
+        key,
+        "--value"
+    )
+
+
+section("01 | SYSTEM STATUS")
+
+print("CHECKED", now.isoformat(timespec="seconds"))
+print("MAINTENANCE DAY", day)
+print("TIME ZONE America/Chicago")
+
+
+section("02 | MASTER PIPELINE")
+
+timer = "pipeline.timer"
+
+check(
+    prop(timer, "ActiveState") == "active"
+    and prop(timer, "UnitFileState") == "enabled",
+    "Master timer"
+)
+
+print("NEXT", prop(timer, "NextElapseUSecRealtime"))
+
+worker = home / ".local/bin/ahp-scheduled-v2"
+
+check(
+    str(worker) in prop("pipeline.service", "ExecStart")
+    and sha(worker) ==
+    "e8b3f864a5136cd7d76bf26f53ae9850119ef13c0594f60204c6dd03e76901f2",
+    "V2 runner integrity"
+)
+
+
+section("03 | EVENT WATCHERS")
+
+for name in ["requests", "track", "replies"]:
+
+    check(
+        prop(name + ".path", "ActiveState") == "active",
+        name + " watcher"
+    )
+
+
+section("04 | RETIRED SCHEDULES")
+
+for name in sorted(steps):
+
+    unit = name + ".timer"
+
+    check(
+        prop(unit, "ActiveState") == "inactive"
+        and (prop(unit, "LoadState") == "not-found"
+             or prop(unit, "UnitFileState") == "disabled"),
+        unit + " retired"
+    )
+
+
+section("05 | EXECUTION HISTORY")
+
+log = root / "runs.jsonl"
+
+core = home / ".local/bin/ahp-pipeline"
+if sha(core) != "2d7134fc078802e764a15c3502d6b005b4c44e01466eafa86878b6f0f6ada93b":
+    sys.exit("STOP pipeline integrity mismatch")
+api = runpy.run_path(str(core))
+events = list(api['history'](log))
+
+print("LOG BYTES", log.stat().st_size)
+
+print(
+    "PREVIOUS LOG RETAINED",
+    (root / "runs.previous.jsonl").exists()
+)
+
+check(
+    prop("pipeline.service", "ActiveState") == "inactive"
+    and prop("pipeline.service", "Result") == "success",
+    "Idle service with last result success"
+)
+
+if events:
+
+    event = events[-1]
+
+    print(
+        "LAST EVENT",
+        event["time"],
+        event["stage"],
+        event["status"]
+    )
+
+
+section("06 | RECEIPT RECONCILIATION")
+
+receipt = root / "completed.json"
+
+if receipt.exists():
+
+    r = read(receipt)
+
+    api['progress'](root, dt.date.fromisoformat(day), r['run'])
+    rows = [
+        event for event in events
+        if event["run"] == r["run"]
+    ]
+
+    passed = {
+        event["stage"]
+        for event in rows
+        if event["status"] == "PASS"
+        and event.get("exit_code") == 0
+    }
+
+    print("LAST RECEIPT", r["day"])
+    print("RUN ID", r["run"])
+
+    for name in sorted(steps):
+
+        print(
+            name.upper(),
+            r["steps"].get(name, "MISSING")
+        )
+
+    check(
+        r["day"] == day
+        and r["steps"] == dict.fromkeys(steps, "PASS")
+        and passed == steps
+        and rows[-1]["stage"] == "pipeline"
+        and rows[-1]["status"] == "PASS",
+        "Daily receipt and execution log agree"
+    )
+
+else:
+
+    check(False, "Completion receipt missing")
+
+
+section("07 | BACKUP RETENTION")
+
+store = state / "ahp-backups/daily"
+
+copies = list(store.glob("daily-*"))
+
+check(
+    len(copies) == 1,
+    "Daily backup count " + str(len(copies))
+)
+
+if len(copies) == 1:
+
+    folder = copies[0]
+
+    if folder.is_symlink():
+        sys.exit("STOP linked backup")
+
+    b = read(folder / "verified.json")
+
+    check(api['fresh_backup'](b.get('verified_utc'), now), "Backup verified this maintenance day")
+    print("BACKUP ID", b["id"])
+    print("VERIFIED UTC", b.get("verified_utc"))
+    print("TABLE COUNT", len(b["rows"]))
+    print("SOURCE ROWS", b["rows"].get("ahp.source_row"))
+
+    manifest = {
+        "online": "cluster/backup_manifest",
+        "offline": "files.json"
+    }[b["mode"]]
+
+    check(
+        b == read(store / "latest.json")
+        and b["id"] == folder.name
+        and b["status"] == "PASS"
+        and len(b["rows"]) == 23
+        and b["rows"]["ahp.source_row"] == 220093
+        and sha(folder / manifest) == b["manifest_sha256"],
+        "Backup receipt and manifest"
+    )
+
+
+section("08 | REPOSITORY AUDIT")
+
+repo = home / "ahp/repo"
+
+
+def git(*args):
+    return run(
+        "git",
+        "--no-optional-locks",
+        "-C",
+        str(repo),
+        *args
+    )
+
+
+print("CHECKOUT", git("rev-parse", "HEAD"))
+
+check(
+    not git("status", "--porcelain"),
+    "Clean working tree"
+)
+
+print("LOCAL BRANCHES")
+
+print(
+    git(
+        "branch",
+        "--format=%(refname:short) %(objectname:short)"
+    )
+)
+
+
+section("09 | CLEANUP INVENTORY")
+
+for name in [
+    "ahp-check.py",
+    "ahp-reconcile.py",
+    "ahp-adversarial.py",
+    "ahp-pipeline-20261224.patch",
+    "ahp-batch-v2.sh"
+]:
+
+    path = home / "ahp" / name
+
+    if path.exists():
+
+        print(
+            "KEEP FOR REVIEW",
+            name,
+            path.stat().st_size,
+            "bytes"
+        )
+
+
+section("10 | CURRENT BOOT HISTORY")
+
+print(
+    run(
+        "journalctl",
+        "--user",
+        "-b",
+        "-u",
+        "ahp-pipeline.service",
+        "-n",
+        "6",
+        "--no-pager"
+    )
+)
+
+
+section("11 | FINAL REPORT")
+
+print("REVIEW ITEMS", len(issues))
+
+for item in issues:
+    print("REVIEW:", item)
+
+if issues:
+    print("RESULT: REVIEW REQUIRED")
+else:
+    print("RESULT: CHECKED ITEMS PASS")
+
+print("DATABASE MODIFIED: NO")
+print("FILES DELETED: NO")
+print("REQUESTS TRANSMITTED: NO")
+
+sys.exit(int(bool(issues)))

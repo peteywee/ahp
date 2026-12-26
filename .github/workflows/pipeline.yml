@@ -1,0 +1,44 @@
+name: AHP pipeline checks
+on:
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: ahp-pipeline-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+jobs:
+  recovery:
+    if: github.event.repository.visibility == 'public'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    env:
+      EXPECTED_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          ref: ${{ env.EXPECTED_SHA }}
+          persist-credentials: false
+      - name: Verify revision and run synthetic pipeline tests
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
+          echo "Testing $EXPECTED_SHA"
+          timeout 25s python3 -IB - <<'PY'
+          import pathlib, unittest
+          def ids(suite):
+              for item in suite:
+                  if isinstance(item, unittest.TestSuite):
+                      yield from ids(item)
+                  else:
+                      yield item.id()
+          inventory = pathlib.Path('docs/test-inventory.txt').read_text().splitlines()
+          expected = sorted(x for x in inventory if x.startswith('test_pipeline'))
+          suite = unittest.defaultTestLoader.discover('tests', pattern='test_pipeline*.py')
+          if len(set(expected)) < 19 or sorted(ids(suite)) != expected:
+              raise SystemExit('Pipeline test inventory mismatch')
+          result = unittest.TextTestRunner(verbosity=2).run(suite)
+          if not result.wasSuccessful() or result.skipped or result.testsRun != len(expected):
+              raise SystemExit('Incomplete pipeline checks')
+          PY

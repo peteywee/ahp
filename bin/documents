@@ -1,0 +1,164 @@
+#!/usr/bin/python3
+"""Private, read-only evidence replay and document staging. 2026-12-24."""
+import datetime, concurrent.futures, fcntl, hashlib, json, os, re, runpy, subprocess, sys, tempfile
+from pathlib import Path
+
+ROOT=Path(__file__).resolve().parents[1]
+a=runpy.run_path(str(ROOT/'bin/boundary-review'))
+b=a['b']
+read,need,base=a['read'],a['need'],a['base']
+out=base/'documents'
+catalog=read(ROOT/'docs/retrieval.json')
+
+def private(p):
+    need(p.is_dir() and not p.is_symlink() and p.stat().st_uid==os.getuid()!=0
+         and not p.stat().st_mode&0o077,'Private owner directory required')
+
+def replay():
+    info=read(base/'latest.json')
+    d=b['verify_inputs'](info)
+    cache=read(base/'record-sources.json')
+    report=read(base/'boundary-review.json')
+    age=datetime.datetime.now(datetime.timezone.utc)-datetime.datetime.fromisoformat(info['completed_utc'])
+    need(datetime.timedelta(0)<=age<datetime.timedelta(days=8),'Stale evidence snapshot')
+    need(report['snapshot']==cache['snapshot']==d.name and
+         report['version']==b['digest'](ROOT/'bin/boundary-review'),'Snapshot or code mismatch')
+    need(cache['urls']==a['urls'] and cache['hashes']==report['park_hashes'] and
+         set(cache['files'])==set(cache['hashes'])==set(a['urls']) and
+         cache['utc']==report['park_retrieved_utc'],'Record sources changed')
+    b['local_inputs'](False)
+    need(json.loads(json.dumps(b['build'](d)))==read(d/'review.json'),'Evidence mismatch')
+    with tempfile.TemporaryDirectory(dir=out) as tmp:
+        for k,h in cache['hashes'].items():
+            p=Path(tmp)/k
+            p.write_text(cache['files'][k])
+            need(b['digest'](p)==h,'Changed supplemental file')
+        expected=json.loads(json.dumps(a['run'](d,Path(tmp))))
+        need(all(report[k]==v for k,v in expected.items()),'Boundary replay mismatch')
+    b['verify_inputs'](info)
+    need(report['screening']=='BLOCKED' and report['approved_premises']==0,'Unexpected promotion')
+    return report
+
+def lookup(rows):
+    groups={}
+    for k,v in rows.items():
+        instrument=(v['INSTRUMENT_NO'] or '').strip()
+        book,page=[str(v[x] or '').strip().lstrip('0') for x in ('DEED_BOOK','DEED_PAGE')]
+        if re.fullmatch(r'D[0-9]{9}',instrument):
+            key='instrument/'+instrument
+        elif book.isdigit() and page.isdigit():
+            key='volume/'+book+'/'+page
+        else:
+            key='manual/'+k
+        groups.setdefault(key,[]).append(k)
+    return groups
+
+def queues(r):
+    rows=r['records']['county']
+    parks={v['key']:dict(status='REQUEST_EXTERIOR_EXHIBIT',references=[],
+             county_candidates=sorted(v['county_overlap'])) for v in r['parks'].values()}
+    for doc,item in catalog.items():
+        for park,page,refs in item['references']:
+            for ref in refs.split():
+                parks[park]['references'].append(dict(document=doc,page=page,lookup=ref))
+    parks['Bob Cooke']['status']='CONFLICT_4624_PAGES_866_AND_869'
+    parks['Helen Wessler Park Site']['status']='OLD_SITE_DO_NOT_TRANSFER'
+    care={k:dict(operation_number=v['issuance']['operation_number'],
+                 conditions=v['issuance']['conditions_on_permit'],city_permits=v['permit_leads'])
+          for k,v in r['operations'].items()}
+    schools={k:dict(campus=v['campus'],historical_only=v['historical_plan_2015'],
+                    permits=v['permit_leads']) for k,v in r['schools'].items()}
+    for key,v in parks.items():
+        v['inbox_label']='park-'+hashlib.sha256(key.encode()).hexdigest()[:16]
+    return dict(county=lookup(rows),parks=parks,childcare=care,schools=schools,
+                private_school_ids=sorted(r['private']),additional_tea_ids=sorted(r['tea_only_inside']),
+                requests_sent=0,screening='BLOCKED',decision='REVIEW_REQUIRED')
+
+def validate(data,pin):
+    need(data.startswith(b'%PDF-') and b'%%EOF' in data[-2048:] and len(data)<=48000000,
+         'Invalid PDF envelope')
+    sha=hashlib.sha256(data).hexdigest()
+    need(not pin or sha==pin,'Unexpected document bytes')
+    return sha
+
+def collect(pair):
+    name,item=pair
+    pin=item['sha256']
+    dest=out/(name+'.pdf')
+    receipt=out/(name+'.json')
+    if dest.is_symlink() or receipt.is_symlink():
+        raise ValueError('Linked cache entry')
+    if dest.exists():
+        prior=read(receipt)
+        need(prior['url']==item['url'] and validate(dest.read_bytes(),pin)==prior['sha256'],
+             'Changed local document '+name)
+        need(prior['status']==('PIN_MATCH' if pin else 'UNVERIFIED_PDF_REVIEW'),'Receipt status drift')
+        return name,prior
+    need(not receipt.exists(),'Missing cached file '+name)
+    with tempfile.TemporaryDirectory(dir=out) as tmp:
+        p=Path(tmp)/'download'
+        try:
+            subprocess.run(['curl','-q','--proto','=https','--max-time','16','--max-filesize','48000000',
+                '-fsS','-o',str(p),item['url']],check=True,timeout=19,stderr=subprocess.DEVNULL)
+            sha=validate(p.read_bytes(),pin)
+        except (subprocess.SubprocessError,ValueError) as exc:
+            return name,dict(status='UNAVAILABLE_OR_CHANGED',reason=str(exc)[:180])
+        record=dict(url=item['url'],sha256=sha,downloaded_utc=b['now'](),
+                    status='PIN_MATCH' if pin else 'UNVERIFIED_PDF_REVIEW')
+        os.link(p,dest)
+        b['write'](receipt,record)
+        return name,record
+
+def inbox(work):
+    folder=out/'inbox'
+    folder.mkdir(mode=0o700,exist_ok=True)
+    private(folder)
+    labels={k.replace('/','-') for k in work['county'] if not k.startswith('manual/')}
+    for item in work['parks'].values():
+        for ref in item['references']:
+            key=ref['lookup']
+            labels.add(('volume-' if '/' in key else 'instrument-')+key.replace('/','-'))
+    for kind in ('schools','childcare'):
+        labels.update(kind+'-'+k for k in work[kind])
+    labels.update('park-'+hashlib.sha256(k.encode()).hexdigest()[:16] for k in work['parks'])
+    index={}
+    for path in sorted(folder.iterdir()):
+        need(not path.is_symlink() and path.is_file() and path.stat().st_size<=48000000,'Unsafe inbox entry')
+        need(path.suffix=='.pdf' and path.stem in labels,'Unknown inbox label')
+        index[path.name]=validate(path.read_bytes(),None)
+    return sorted(labels),index
+
+
+def main():
+    os.umask(0o077)
+    private(base)
+    out.mkdir(mode=0o700,exist_ok=True)
+    private(out)
+    with (base/'lock').open('a') as lock:
+        fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        r=replay()
+        print('REPLAY PASS',r['snapshot'],'| SCREENING BLOCKED',flush=True)
+        work=queues(r)
+        labels,local=inbox(work)
+        previous=out/'review.json'
+        if previous.exists():
+            old=read(previous)['inbox']
+            need(all(local.get(k)==v for k,v in old.items()),'Inbox file removed or changed')
+        with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
+            files=dict(pool.map(collect,catalog.items()))
+        need(read(base/'boundary-review.json')==r and read(base/'latest.json')['snapshot']==r['snapshot'],
+             'Snapshot changed during collection')
+        counts={k:len(work[k]) for k in ['parks','schools','childcare','county']}
+        counts.update(park_reference_groups=sum(bool(v['references']) for v in work['parks'].values()),
+                      pins=sum(v['status']=='PIN_MATCH' for v in files.values()))
+        missing=[k for k,v in files.items() if v['status']=='UNAVAILABLE_OR_CHANGED']
+        need(inbox(work)==(labels,local),'Inbox changed during collection')
+        report=dict(inbox=local,allowed_labels=labels,snapshot=r['snapshot'],checked_utc=b['now'](),counts=counts,files=files,
+                    queues=work,catalog_sha256=b['digest'](ROOT/'docs/retrieval.json'))
+        if any(catalog[k]['sha256'] for k in missing):
+            b['write'](out/'attempt.json',report)
+            sys.exit('PINNED DOCUMENTS PENDING '+str(missing))
+        b['write'](out/'review.json',report)
+        print('DOCUMENT STAGING',counts,'pending',missing,'| REVIEW REQUIRED')
+if __name__=='__main__':
+    main()

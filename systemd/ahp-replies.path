@@ -1,0 +1,4 @@
+[Path]
+PathChanged=%h/.local/state/ahp-evidence/tracking/inbox
+[Install]
+WantedBy=paths.target

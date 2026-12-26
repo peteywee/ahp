@@ -1,0 +1,190 @@
+#!/usr/bin/python3
+"""AHP local maintenance, 2026-12-24. Worker deadlines are enforced by systemd."""
+import datetime as dt
+import fcntl
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import time
+import uuid
+from zoneinfo import ZoneInfo
+
+CENTRAL = ZoneInfo('America/Chicago')
+
+def due_day(now):
+    local = now.astimezone(CENTRAL)
+    return local.date() - dt.timedelta(days=int(local.hour < 2))
+
+def completed(folder, day):
+    try:
+        receipt = json.loads((folder/'completed.json').read_text())
+    except (FileNotFoundError, ValueError):
+        return False
+    return (isinstance(receipt, dict) and receipt.get('day') == day.isoformat()
+            and receipt.get('steps') == dict.fromkeys(STEPS,'PASS')
+            and bool(receipt.get('run')))
+
+
+def fresh_backup(stamp, now):
+    try:
+        verified = dt.datetime.fromisoformat(stamp)
+        return (verified.tzinfo is not None and verified <= now
+                and due_day(verified) == due_day(now))
+    except (TypeError, ValueError, OverflowError):
+        return False
+
+def history(log):
+    with log.open('rb') as stream:
+        for line_no, raw in enumerate(stream, 1):
+            try:
+                row = json.loads(raw)
+                if (not raw.endswith(b'\n') or not isinstance(row, dict)
+                        or any(not isinstance(row.get(k), str) or not row[k]
+                               for k in ('run','stage','status','time'))):
+                    raise ValueError
+            except (ValueError, UnicodeError):
+                raise SystemExit(f'STOP invalid runs.jsonl line {line_no}, preserve log and inspect journal') from None
+            yield row
+
+def progress(folder, day, receipt_run=None, *, recover=False):
+    """Replay one day's full runs. A partial job cannot settle an unknown outcome."""
+    run, pending, done, final = None, None, {}, False
+    def require(ok, why):
+        if not ok:
+            raise SystemExit('STOP '+why)
+    log = folder/'runs.jsonl'
+    if not log.exists() and receipt_run is None:
+        return None, {}
+    remaining = []
+    for e in history(log):
+        stage, status = e['stage'], e['status']
+        if stage == 'pipeline' and status == 'START':
+            if e.get('day') != str(day) or e.get('scope') != 'all':
+                continue
+            if receipt_run is not None and e['run'] != receipt_run:
+                continue
+            require(not pending, 'Unknown worker outcome before next run')
+            remaining = list(STEPS)
+            run, done, final = e['run'], {}, False
+            require(isinstance(run,str) and len(run)==32 and all(c in '0123456789abcdef' for c in run),
+                    'Invalid run ID')
+            continue
+        if not run or e['run'] != run:
+            continue
+        if stage == 'pipeline':
+            require(not pending and not final and e.get('scope') == 'all'
+                    and status in ('PASS','FAIL','RESUME'), 'Invalid pipeline transition')
+            if status == 'RESUME':
+                remaining = [s for s in STEPS if s not in done]
+            elif status == 'PASS':
+                require(len(done) == len(STEPS), 'Incomplete pipeline history')
+                final = True
+            else:
+                remaining = []
+            continue
+        require(not final and stage in STEPS, 'Unexpected worker')
+        if status in ('START','BLOCKED'):
+            require(remaining and stage == remaining.pop(0), 'Invalid worker order')
+        final = False
+        if status == 'START':
+            require(not pending, 'Overlapping workers')
+            pending = stage
+            done.pop(stage,None)
+            if stage == 'evidence':
+                done.pop('documents',None)
+        else:
+            require((pending == stage and status in ('PASS','FAIL')) or
+                    (not pending and status == 'BLOCKED'), 'Invalid worker history')
+            pending = None
+            if status == 'PASS':
+                require(e.get('exit_code') == 0, 'Invalid success code')
+                require(stage != 'documents' or 'evidence' in done, 'Missing evidence')
+                done[stage] = 'PASS'
+            else:
+                done.pop(stage,None)
+    require(not pending, f'Unknown outcome for {pending}, inspect journal')
+    if receipt_run is not None:
+        require(run == receipt_run and final and done == dict.fromkeys(STEPS,'PASS'),
+                'Receipt does not match completed worker history')
+    if recover and final and receipt_run is None:
+        checkpoint(folder, day, run, done)
+        return run, None
+    return run, done
+
+def checkpoint(folder, day, run_id, results):
+    tmp = folder/(uuid.uuid4().hex+'.tmp')
+    with tmp.open('x') as out:
+        json.dump(dict(day=day.isoformat(),run=run_id,steps=results),out)
+        out.flush()
+        os.fsync(out.fileno())
+    tmp.replace(folder/'completed.json')
+    fd = os.open(folder, os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+STEPS = ('backup', 'check', 'evidence', 'documents')
+
+def start(name):
+    return subprocess.run(['/usr/bin/systemctl','--user','start','ahp-'+name+'.service'],
+                          stdin=subprocess.DEVNULL, check=False).returncode
+
+def run(folder, worker=start, only=None, due=False, clock=lambda: dt.datetime.now(dt.timezone.utc)):
+    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if folder.is_symlink() or folder.stat().st_uid != os.getuid() or folder.stat().st_mode & 0o077:
+        raise PermissionError('Private state directory required')
+    with (folder/'lock').open('a') as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return 75
+        while True:
+            run_id = uuid.uuid4().hex
+            results = {}
+            def record(stage, status, **extra):
+                row = dict(run=run_id, time=dt.datetime.now(dt.timezone.utc).isoformat(),
+                           stage=stage, status=status, **extra)
+                line = json.dumps(row, separators=(',',':'))
+                with (folder/'runs.jsonl').open('a') as out:
+                    print(line, file=out, flush=True)
+                    os.fsync(out.fileno())
+                print(line, flush=True)
+            day = due_day(clock())
+            if due and only is None and completed(folder,day):
+                progress(folder,day,json.loads((folder/'completed.json').read_text())['run'])
+                record('pipeline','SKIP',day=day.isoformat(),reason='already completed')
+                return 0
+            record('pipeline','START',day=day.isoformat(), scope=only or 'all')
+            for name in STEPS:
+                if only and name != only and not (only == 'documents' and name == 'evidence'):
+                    continue
+                if name == 'documents' and results.get('evidence') != 'PASS':
+                    results[name] = 'BLOCKED'
+                    record(name,'BLOCKED',reason='evidence')
+                    continue
+                record(name,'START')
+                before = time.monotonic()
+                try:
+                    code = worker(name)
+                except (OSError,subprocess.SubprocessError):
+                    code = 125
+                results[name] = 'PASS' if code == 0 else 'FAIL'
+                record(name,results[name],exit_code=code,seconds=round(time.monotonic()-before,3))
+            ok = bool(results) and all(value == 'PASS' for value in results.values())
+            record('pipeline','PASS' if ok else 'FAIL',scope=only or 'all')
+            if ok and only is None:
+                checkpoint(folder, day, run_id, results)
+            if not (ok and due and due_day(clock()) > day):
+                return 0 if ok else 1
+
+if __name__ == '__main__':
+    os.umask(0o077)
+    folder = Path.home()/'.local/state/ahp-pipeline'
+    if sys.argv[1:] == ['--due']:
+        sys.exit(run(folder,due=True))
+    if len(sys.argv)>2 or (len(sys.argv)==2 and sys.argv[1] not in STEPS):
+        sys.exit('pipeline [--due|backup|check|evidence|documents]')
+    sys.exit(run(Path.home()/'.local/state/ahp-pipeline',only=next(iter(sys.argv[1:]),None)))
