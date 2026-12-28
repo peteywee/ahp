@@ -1,0 +1,332 @@
+#!/usr/bin/python3
+"""AHP V2 incident recovery, 2026-12-28. Run as owner, never sudo."""
+import datetime as dt, fcntl, json, os, pwd, re, subprocess, sys, tempfile, time
+from pathlib import Path
+
+H=Path.home()
+B=H/'.local/share/ahp'
+D=B/'pg17'
+S=B/'socket'
+L=H/'.local/bin'
+P=H/'.local/state/ahp-pipeline'
+A=H/'.local/state/ahp-backups/daily'
+U=H/'.config/systemd/user'
+PG=Path('/usr/lib/postgresql/17/bin')
+OWNER=pwd.getpwuid(os.getuid()).pw_name
+PREV='5399267a9bfe508f0e862471151784cd84f74d3d'
+FIX='86ad8c7d077d73215f83a3107fcc06e02a2c0d2a'
+ENV={k:v for k,v in os.environ.items() if not k.startswith('PG')}
+ENV.update(PGCONNECT_TIMEOUT='3',LC_ALL='C',GIT_NO_REPLACE_OBJECTS='1',SYSTEMD_PAGER='cat')
+
+def need(ok,reason):
+    if not ok: raise SystemExit('HOLD '+reason)
+
+def cmd(*args,limit=8,allow=(0,)):
+    r=subprocess.run(args,stdin=subprocess.DEVNULL,capture_output=True,env=ENV,
+                     timeout=limit,close_fds=True)
+    if r.returncode not in allow:
+        sys.exit('HOLD '+str(args[0])+' '+str(args[1])+' '+(r.stderr or r.stdout).decode(errors='replace')[-600:])
+    return r
+
+def out(*args,**kw):
+    return cmd(*args,**kw).stdout.decode().strip()
+
+def ctl(*args):
+    return out('/usr/bin/systemctl','--user',*args)
+
+def prop(name,key):
+    return ctl('show','ahp-'+name+'.service','-p',key,'--value')
+
+def lock(path):
+    need(path.is_file() and not path.is_symlink(),'missing or linked lock '+str(path))
+    f=path.open('rb')
+    try: fcntl.flock(f,fcntl.LOCK_EX|fcntl.LOCK_NB)
+    except BaseException:
+        f.close()
+        raise
+    return f
+
+def private(d):
+    need(d.resolve()==d and d.is_dir() and d.stat().st_uid==os.getuid()!=0
+         and not d.stat().st_mode&0o077,'unsafe directory '+str(d))
+
+def load(p):
+    need(p.is_file() and not p.is_symlink(),'missing or linked '+str(p))
+    return json.loads(p.read_bytes())
+
+def config():
+    for d in B,D,S: private(d)
+    need((D/'PG_VERSION').read_text().strip()=='17','wrong PG version')
+    bundle=(L/'ahp-backup').resolve(strict=True).parents[1]
+    need(bundle==H/'.local/share/ahp-backup/a58ff2809731df357837326fa789a81b3e125dd1','backup release')
+    need(load(D/'ahp-receipt.json')['files']==load(bundle/'docs/lab-test.json')['files'],'cluster receipt')
+    for key,value in [('port','55432'),('data_directory',str(D)),('listen_addresses',''),('unix_socket_directories',str(S))]:
+        need(out(PG/'postgres','-D',D,'-C',key)==value,'PG configuration '+key)
+
+def probe():
+    return cmd(PG/'pg_isready','-h',S,'-p','55432','-U',OWNER,'-d','ahp','-t','2',allow=(0,1,2,3)).returncode
+
+def identity():
+    q="""SELECT current_setting('data_directory'),current_setting('listen_addresses'),
+       current_setting('server_version_num')::int/10000,pg_is_in_recovery(),postgis_lib_version(),
+       (SELECT count(*) FROM ahp.source_row),(SELECT count(*) FROM ahp.source_disposition),
+       (SELECT count(*) FROM ahp.parcel),(SELECT count(*) FROM ahp.property),
+       (SELECT count(*) FROM ahp.facility),(SELECT count(*) FROM ahp_store.geometry_quarantine),
+       (SELECT count(*) FROM ahp.screening_result),
+       (SELECT count(*) FROM pg_stat_activity WHERE pid<>pg_backend_pid()
+         AND backend_type IN ('client backend','walsender'))"""
+    row=out(PG/'psql','-X','-w','-Atq','-v','ON_ERROR_STOP=1','-h',S,'-p','55432','-U',OWNER,
+            '-d','ahp','-c','BEGIN READ ONLY; '+q+'; ROLLBACK',limit=12).split('|')
+    need(len(row)==13 and row[:4]==[str(D),'','17','f'] and row[4].startswith('3.')
+         and row[5:-1]==['220093','220093','109599','98601','427','61','0'],'live identity or counts')
+    print('PASS PostgreSQL 17, PostGIS',row[4],'and seven counts')
+    return int(row[-1])
+
+def inherited(pid,path,proc=Path('/proc')):
+    root=proc/str(pid)
+    fd=root/'fd/9'
+    return (root.stat().st_uid==os.getuid() and fd.exists() and fd.samefile(path)
+            and re.search(r'^lock:.*\bFLOCK\s+ADVISORY\s+WRITE\b',
+                          (root/'fdinfo/9').read_text(),re.M) is not None)
+
+def pidfile():
+    p=D/'postmaster.pid'
+    need(not p.is_symlink(),'linked postmaster.pid')
+    if not p.exists(): return None
+    lines=p.read_text().splitlines()
+    need(len(lines)>=5 and lines[0].isdigit() and int(lines[0])>1 and
+         lines[1]==str(D) and lines[3]=='55432' and lines[4]==str(S),'ambiguous postmaster identity')
+    return int(lines[0])
+
+def db(repair=False):
+    config()
+    try: guard=lock(B/'lock')
+    except BlockingIOError:
+        need(repair,'maintenance lock busy')
+        pid=pidfile()
+        need(pid and inherited(pid,B/'lock') and Path('/proc',str(pid),'exe').samefile(PG/'postgres'),
+             'lock owner is not the expected PG process with inherited FD 9')
+        need(probe()==0 and identity()==0,'database busy or unavailable')
+        need(pidfile()==pid and inherited(pid,B/'lock'),'lock changed')
+        print('CONFIRMED inherited PG lock. Clean smart shutdown')
+        cmd(PG/'pg_ctl','-D',D,'-m','smart','-w','-t','18','stop',limit=22)
+        guard=lock(B/'lock')
+    with guard:
+        ready=probe()
+        if ready==2:
+            pid=pidfile()
+            need(not pid or not Path('/proc',str(pid)).exists(),'recorded PID still exists')
+            need(cmd(PG/'pg_ctl','-D',D,'status',allow=(0,3)).returncode==3,'PG process still running')
+            print('Starting existing cluster in its own user service')
+            ctl('start','ahp-private-pg17.service')
+            until=time.monotonic()+18
+            while time.monotonic()<until:
+                if probe()==0: break
+                time.sleep(.5)
+            else: sys.exit('HOLD database startup, see journal for ahp-private-pg17')
+        else: need(ready==0,'database rejecting connections')
+        identity()
+    with lock(B/'lock'): print('PASS maintenance lock released')
+
+def git(rev,path):
+    return cmd('git','-C',H/'ahp/repo','show',rev+':'+path).stdout
+
+def write(p,data):
+    need(p.parent.resolve()==p.parent and not p.is_symlink(),'linked path '+str(p))
+    p.parent.mkdir(mode=0o700,parents=True,exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=p.parent,delete=False) as f:
+        f.write(data)
+        f.flush()
+        os.fchmod(f.fileno(),0o600 if U in p.parents else 0o700)
+        os.fsync(f.fileno())
+    os.replace(f.name,p)
+    fd=os.open(p.parent,os.O_DIRECTORY)
+    try: os.fsync(fd)
+    finally: os.close(fd)
+
+def units():
+    return {
+      U/'ahp-private-pg17.service':b"""[Unit]
+Description=Existing AHP PostgreSQL 17 cluster
+[Service]
+Type=exec
+ExecStart=/usr/lib/postgresql/17/bin/postgres -D %h/.local/share/ahp/pg17
+KillMode=mixed
+KillSignal=SIGINT
+SendSIGKILL=no
+TimeoutStopSec=90
+UMask=0077
+""",
+      U/'ahp-backup.service.d/70-ahp-ready.conf':b"""[Service]
+ExecStartPre=/usr/bin/python3 -IB %h/.local/bin/ahp-recover-v2 db
+"""}
+
+def restore(api,fresh):
+    copies=list(A.glob('daily-*'))
+    need(len(copies)==1 and not copies[0].is_symlink(),'daily inventory')
+    b=load(copies[0]/'verified.json')
+    need(b['status']=='PASS' and len(b['rows'])==23 and b['rows']['ahp.source_row']==220093,'backup counts')
+    if fresh: need(api['fresh_backup'](b['verified_utc'],dt.datetime.now(dt.timezone.utc)),'backup freshness')
+    print('Testing isolated restore',copies[0].name)
+    # The existing verifier owns the lifetime and cleanup of the disposable restore.
+    child=subprocess.Popen(['/usr/bin/python3','-IB',L/'ahp-backup','verify'],env=ENV)
+    for attempt in range(3):
+        try:
+            need(child.wait(timeout=20)==0,'physical restore')
+            break
+        except subprocess.TimeoutExpired: print('CHECKPOINT restore running')
+    else: sys.exit('HOLD restore exceeded three checkpoints')
+
+def history(api):
+    day=api['due_day'](dt.datetime.now(dt.timezone.utc))
+    r=load(P/'completed.json')
+    last=dt.date.fromisoformat(r['day'])
+    need(last<=day and api['completed'](P,last),'receipt structure or clock')
+    api['progress'](P,last,r['run'])
+    run,done=api['progress'](P,day)
+    print('DAY',day,'LAST',last,'SKIP',sorted(done),'REMAIN',[k for k in api['STEPS'] if k not in done])
+    return day==last
+
+def install(rev):
+    items=units()
+    pgunit=U/'ahp-private-pg17.service'
+    def pgprop(key):
+        return out('systemctl','--user','show',pgunit.name,'-p',key,'--value',allow=(0,4))
+    existing=pgprop('FragmentPath')
+    need(not existing or existing==str(pgunit),'conflicting PG service')
+    need(not pgprop('DropInPaths'),'unexpected PG override')
+    items[L/'ahp-recover-v2']=git(rev,'bin/recover-v2')
+    for path,data in items.items():
+        need(not path.is_symlink() and (not path.exists() or path.read_bytes()==data),'conflict '+str(path))
+    for path in [L/'ahp-recover-v2',*units()]:
+        data=items[path]
+        if not path.exists(): write(path,data)
+        need(path.read_bytes()==data,'installation '+str(path))
+    ctl('daemon-reload')
+    need('ahp-recover-v2 db' in prop('backup','ExecStartPre') and
+         'boundary-review check' in prop('evidence','ExecStartPost') and
+         prop('private-pg17','LoadState')=='loaded' and pgprop('FragmentPath')==str(pgunit) and not pgprop('DropInPaths'),'unit configuration')
+
+def idle():
+    for n in ('pipeline','backup','check','evidence','documents'):
+        state=prop(n,'ActiveState')
+        if state=='activating' and n=='backup' and prop(n,'SubState')=='auto-restart':
+            need(prop(n,'MainPID')=='0' and prop(n,'ControlPID')=='0','active backup')
+            ctl('stop','ahp-backup.service')
+            state=prop(n,'ActiveState')
+        need(state in ('inactive','failed'),'busy '+n+' '+state)
+
+def monitor():
+    for i in range(12):
+        for j in range(10):
+            time.sleep(2)
+            state=prop('pipeline','ActiveState')
+            if state in ('inactive','failed'):
+                return state=='inactive' and prop('pipeline','Result')=='success'
+        print('CHECKPOINT',i+1,'service still running')
+    sys.exit('HOLD still running, service left alone')
+
+def apply(rev):
+    need(re.fullmatch('[0-9a-f]{40}',rev) and out('git','-C',H/'ahp/repo','rev-parse',rev+'^')==FIX,'unexpected parent')
+    api={'__name__':'inspection'}
+    exec(compile(git(FIX,'bin/pipeline'),'pipeline','exec'),api)
+    private(P)
+    private(A)
+    config()
+    for unit in ['ahp-backup.service','ahp-evidence.service','ahp-evidence.service.d/30-boundary-review.conf']:
+        need((U/unit).read_bytes()==git(FIX,'systemd/'+unit),'unexpected unit '+unit)
+    need(str(L/'ahp-scheduled-v2') in prop('pipeline','ExecStart'),'unexpected runner')
+    need(ctl('is-active','ahp-pipeline.timer')=='active','timer')
+    commands=['ahp-pipeline','ahp-scheduled-v2','ahp-resume','ahp-status']
+    def bundle(commit):
+        return {L/n:git(commit,'bin/'+('pipeline' if n=='ahp-pipeline' else n)) for n in commands}
+    old,new=bundle(PREV),bundle(FIX)
+    save=H/'.local/state/ahp-rollback-86ad8c7'
+    with lock(P/'lock'):
+        for path in old:
+            need(not path.is_symlink() and path.read_bytes() in (old[path],new[path]),'unexpected command '+path.name)
+        history(api)
+        restore(api,False)
+        save.mkdir(exist_ok=True,mode=0o700)
+        private(save)
+        for path,data in old.items():
+            dest=save/path.name
+            need(not dest.is_symlink(),'rollback link')
+            if not dest.exists(): write(dest,data)
+            need(dest.read_bytes()==data,'rollback mismatch '+path.name)
+        # Preflight before installing any new service file.
+        try: guard=lock(B/'lock')
+        except BlockingIOError:
+            pid=pidfile()
+            need(pid and inherited(pid,B/'lock') and Path('/proc',str(pid),'exe').samefile(PG/'postgres')
+                 and probe()==0 and identity()==0,'unrelated lock, active clients or unexpected cluster')
+        else: guard.close()
+        idle()
+        install(rev)
+        db(True)
+        idle()
+        # Use the tested scheduler with stricter receipt validation, even on a partial retry.
+        try:
+            for path,data in new.items():
+                if path.read_bytes()!=data: write(path,data)
+                need(path.read_bytes()==data,'command verification')
+        except BaseException:
+            for path,data in old.items(): write(path,data)
+            raise
+        for n in ('backup','check','evidence','documents','pipeline','private-pg17'):
+            if prop(n,'ActiveState')=='failed': ctl('reset-failed','ahp-'+n+'.service')
+        current=history(api)
+    if not current or prop('pipeline','Result')!='success':
+        for attempt in range(2):
+            before=prop('evidence','InvocationID')
+            ctl('start','--no-block','ahp-pipeline.service')
+            if monitor(): break
+            after=prop('evidence','InvocationID')
+            need(not attempt and after and before!=after and prop('evidence','ActiveState')=='failed'
+                 and "KeyError: 'objectIds'" in out('journalctl','--user','-o','cat','--no-pager','-n','30',
+                 '_SYSTEMD_INVOCATION_ID='+after),'pipeline failure')
+            print('Retrying one incomplete GIS response via the same scheduler')
+            time.sleep(3)
+    with lock(P/'lock'):
+        need(history(api),'no completion for current day')
+        db()
+        restore(api,True)
+        e=H/'.local/state/ahp-evidence'
+        r=load(e/'boundary-review.json')
+        need(r['screening']=='BLOCKED' and r['approved_premises']==0 and
+             r['snapshot']==load(e/'latest.json')['snapshot']==load(e/'record-sources.json')['snapshot'],'evidence reconciliation')
+        need(subprocess.run(['/usr/bin/python3','-IB',L/'ahp-status'],env=ENV,timeout=25).returncode==0,'monitor')
+    print('V2 RECOVERY PASS',rev)
+
+def test():
+    with tempfile.TemporaryDirectory() as d:
+        p=Path(d)/'lock'
+        p.touch()
+        for close in (False,True):
+            script='exec 9>>"$1"; flock -n 9 || exit 1; '+('exec 9>&-; ' if close else '')+'echo ready; exec sleep 10'
+            with subprocess.Popen(['bash','-c',script,'_',p],stdout=subprocess.PIPE) as child:
+                try:
+                    need(child.stdout.readline()==b'ready\n','child')
+                    need(inherited(child.pid,p)!=close,'inherited lock control')
+                    try: guard=lock(p)
+                    except BlockingIOError: need(not close,'unexpected busy')
+                    else:
+                        guard.close()
+                        need(close,'missed contention')
+                finally: child.terminate()
+        print('PASS real FD 9 contention and closed descriptor controls')
+
+if __name__=='__main__':
+    os.umask(0o077)
+    if sys.argv[1:]==['test']: test()
+    elif sys.argv[1:]==['db']: db()
+    elif len(sys.argv)==3 and sys.argv[1]=='apply':
+        try:
+            test()
+            apply(sys.argv[2])
+        except BaseException:
+            for name in ('private-pg17','pipeline','backup','check','evidence','documents'):
+                print('DIAGNOSTIC',name,flush=True)
+                subprocess.run(['journalctl','--user','--no-pager','-u','ahp-'+name+'.service','-n','9','-o','cat'],timeout=5)
+            raise
+    else: sys.exit('Use test or apply COMMIT')
