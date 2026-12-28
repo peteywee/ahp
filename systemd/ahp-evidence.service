@@ -1,0 +1,10 @@
+[Unit]
+Description=Stage public facility data without database access
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -IB %h/.local/share/ahp-evidence/current/bin/evidence-batch refresh
+UMask=0077
+NoNewPrivileges=yes
+Nice=10
+TimeoutStartSec=45s

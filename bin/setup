@@ -21,8 +21,13 @@ env.update(LC_ALL='C',PGCONNECT_TIMEOUT='4')
 def run(cmd,*args,stdin='',timeout=20):
     proc=subprocess.run([str(bindir/cmd),*map(str,args)],input=stdin,env=env,
         capture_output=True,text=True,timeout=timeout)
-    if proc.returncode or re.search(r'\b(?:ERROR|FATAL|PANIC):',proc.stderr):
-        raise SystemExit(proc.stderr[:1600] or proc.stdout[:800] or 'Failed: '+cmd)
+    # PostgreSQL standalone may exit zero after a SQL error. Capture the
+    # first diagnostic before bounding output, even after many PASS notices.
+    error=re.search(r'\b(?:ERROR|FATAL|PANIC):[^\r\n]*',proc.stderr)
+    if error:
+        raise SystemExit(error.group(0)[:1600])
+    if proc.returncode:
+        raise SystemExit('Failed: '+cmd+' '+(proc.stderr or proc.stdout)[-800:])
     return proc.stdout+proc.stderr
 def require(ok,msg):
     if not ok: sys.exit('STOP '+msg)

@@ -1,0 +1,177 @@
+{
+  "wessler-rendering": {
+    "url": "https://www.arlingtontx.gov/files/assets/city/v/2/parks-amp-recreation/documents/parks/helen-wessler-park-rendering.pdf",
+    "sha256": "90d6eb456e4af16e779cd39d174664925764f9f2098b99473abf73a71b7da200",
+    "references": []
+  },
+  "athlos-site-plan": {
+    "url": "https://arlingtontx.granicus.com/MetaViewer.php?clip_id=1703&meta_id=202255&view_id=9",
+    "sha256": "5da4a55c58a534a26d1cff9435f6f283fa55f8f383d4c4d855d543984bf515b2",
+    "references": []
+  },
+  "park-exhibit-01": {
+    "url": "https://arlingtontx.granicus.com/MetaViewer.php?clip_id=506&meta_id=54330&view_id=9",
+    "sha256": "dd20de663cd0bf27782bbee1c1a67174dbda2ad6d3668025c63f3a0b64207365",
+    "references": [
+      [
+        "Bob Cooke",
+        1,
+        "5309/948 4624/869"
+      ]
+    ]
+  },
+  "park-exhibit-02": {
+    "url": "https://arlingtontx.granicus.com/MetaViewer.php?clip_id=587&meta_id=64845&view_id=2",
+    "sha256": "8ebb089bb269200ffe9fc93b8b93470ebe0809aa45d63ba7fa1dbd4dbd47ecbc",
+    "references": [
+      [
+        "Bob Cooke",
+        26,
+        "4624/866 5309/948"
+      ],
+      [
+        "Helen Wessler Park Site",
+        27,
+        "3226/211"
+      ],
+      [
+        "Burl L. Wilkes",
+        28,
+        "2896/327"
+      ],
+      [
+        "Carl Knox Jr.",
+        28,
+        "12350/2231"
+      ]
+    ]
+  },
+  "park-exhibit-03": {
+    "url": "https://arlingtontx.granicus.com/MetaViewer.php?clip_id=733&meta_id=85954&view_id=2",
+    "sha256": "db95788520b1dbb11bde23def293c755ea804bb605d924b33b421af3e7d02bcf",
+    "references": [
+      [
+        "Bob Findlay",
+        27,
+        "6435/438"
+      ]
+    ]
+  },
+  "park-exhibit-04": {
+    "url": "https://arlingtontx.granicus.com/MetaViewer.php?clip_id=883&meta_id=109253&view_id=9",
+    "sha256": "cedbe0270f8cc9b6ddc17668e7719a4fce9e559e717ac704750610aafb78f4e2",
+    "references": [
+      [
+        "California Lane",
+        28,
+        "15081/322"
+      ],
+      [
+        "H.A.D. Dunsworth",
+        28,
+        "4999/622"
+      ]
+    ]
+  },
+  "park-exhibit-05": {
+    "url": "https://arlingtontx.granicus.com/MetaViewer.php?clip_id=1127&meta_id=135630&view_id=",
+    "sha256": "2231044816588f0434f5fe7ea1419e9393ce20442ff2de6a8e9a5ff82a2ab9b9",
+    "references": [
+      [
+        "W.O. & Zeta Workman",
+        17,
+        "11807/2287"
+      ]
+    ]
+  },
+  "park-exhibit-06": {
+    "url": "https://arlingtontx.granicus.com/MetaViewer.php?clip_id=658&meta_id=76133&view_id=9",
+    "sha256": "c9889b58c2f6de20d286d47472f1e04c3c12aa9231bc484f0967530864fa473a",
+    "references": [
+      [
+        "B.C. Barnes",
+        27,
+        "4776/928"
+      ],
+      [
+        "Brantley Hinshaw",
+        27,
+        "6888/229"
+      ]
+    ]
+  },
+  "park-exhibit-07": {
+    "url": "https://arlingtontx.granicus.com/MetaViewer.php?clip_id=602&meta_id=66823&view_id=2",
+    "sha256": "ceb14865b3263465b2efcac70083333b709bfe349848a28f8409fa7e553916da",
+    "references": [
+      [
+        "Randol Mill",
+        27,
+        "2565/404"
+      ]
+    ]
+  },
+  "park-exhibit-08": {
+    "url": "https://arlingtontx.granicus.com/MetaViewer.php?clip_id=587&meta_id=64839&view_id=9",
+    "sha256": "f3ce6fe2702a7c9a028f2913fe9937fc9d0d2dae8da3df9be6e45d15b1c70829",
+    "references": [
+      [
+        "Jake Langston",
+        24,
+        "6723/1197"
+      ]
+    ]
+  },
+  "park-exhibit-09": {
+    "url": "https://arlingtontx.granicus.com/MetaViewer.php?clip_id=902&meta_id=111411&view_id=9",
+    "sha256": "7484dfbb82468cd583d7574e5e85300a900736f07cc010031ff1c92e78dab85c",
+    "references": [
+      [
+        "Gene Schrickel Jr.",
+        28,
+        "D204004793 15093/135"
+      ]
+    ]
+  },
+  "park-exhibit-10": {
+    "url": "https://arlingtontx.granicus.com/MetaViewer.php?clip_id=1662&meta_id=196971&view_id=2",
+    "sha256": "1369e069f02584a4d2cd0c9a440f52dd30bf98fa7227e12db4a71fba992f3964",
+    "references": [
+      [
+        "Cliff Nelson",
+        27,
+        "7734/975"
+      ],
+      [
+        "Deaver",
+        27,
+        "12119/313"
+      ],
+      [
+        "Pirie",
+        27,
+        "3168/544"
+      ]
+    ]
+  },
+  "sup16-1-case": {
+    "url": "https://arlingtontx.granicus.com/MetaViewer.php?clip_id=2147&meta_id=243306&view_id=2",
+    "sha256": "b72a94d6ddbe6143457c5243bdb52af964ce86b1a443d01c5a2eafbea96d0b4d",
+    "references": []
+  },
+  "sup16-1-draft": {
+    "url": "https://arlingtontx.granicus.com/MetaViewer.php?clip_id=2156&meta_id=244324&view_id=9",
+    "sha256": "64dcb234a780928350c7465ed3265f816bec82a118271b1d40071a31fd5d142b",
+    "references": []
+  },
+  "sup16-1-site-plan": {
+    "url": "https://arlingtontx.granicus.com/MetaViewer.php?view_id=9&clip_id=2147&meta_id=243307",
+    "sha256": "d10477ea94edeaa83f0ed65d95e2c726952a76fd1276d8545a89168c75011b7c",
+    "references": []
+  },
+  "aisd-2015-review": {
+    "url": "https://www.aisd.net/bond/wp-content/files/sites/102/2017/10/BOND_cboc-meeting-materials_20150406.pdf",
+    "sha256": null,
+    "references": []
+  }
+}

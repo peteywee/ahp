@@ -1,0 +1,12 @@
+[Unit]
+Description=Verify AHP evidence and generate private unsent records drafts
+After=ahp-documents.service
+
+[Service]
+Type=oneshot
+UMask=0077
+NoNewPrivileges=yes
+Nice=10
+RestrictAddressFamilies=AF_UNIX
+ExecStart=/usr/bin/python3 -IB %h/.local/share/ahp-requests/current/bin/request-batch
+TimeoutStartSec=60

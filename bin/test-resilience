@@ -1,0 +1,110 @@
+#!/usr/bin/python3
+"""Offline synthetic tests, 2026-12-24. No application cluster or user records."""
+import json, os, runpy, tempfile, unittest
+from unittest.mock import patch
+from pathlib import Path
+from osgeo import ogr
+root=Path(__file__).resolve().parent
+def load(name):
+    return runpy.run_path(str(root/name))
+b=load('backup')
+s=b['s']
+gis=load('boundary-review')
+auto=load('auto')
+imp=load('rehearse')
+
+class Guards(unittest.TestCase):
+    def setUp(self):
+        tmp=tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.p=Path(tmp.name)
+    def archive(self,i):
+        d=self.p/('daily-20261224T00000000000%dZ'%i)
+        d.mkdir()
+        b['save'](d/'verified.json',dict(format=b['PRIVATE'],status='PASS',id=d.name))
+        return d
+    def test_rotation_clock_rollback(self):
+        old,new=self.archive(2),self.archive(1)
+        manual=self.p/'manual'
+        manual.mkdir()
+        link=self.p/'daily-20261224T000000000003Z'
+        link.symlink_to(manual)
+        try:b['prune'](self.p,new)
+        except RuntimeError as e:self.fail(str(e))
+        self.assertEqual(b['archives'](self.p),[new])
+        self.assertFalse(old.exists())
+        self.assertTrue(manual.exists() and link.is_symlink())
+    def test_bad_replacement_preserves_old(self):
+        old,new=self.archive(1),self.archive(2)
+        (new/'verified.json').write_bytes(b'bad')
+        with self.assertRaisesRegex(RuntimeError,'Replacement'):b['prune'](self.p,new)
+        self.assertEqual(b['archives'](self.p),[old])
+    def test_lock(self):
+        with b['lock'](self.p):
+            with self.assertRaises(BlockingIOError):b['lock'](self.p)
+        with b['lock'](self.p):pass
+    def test_restore_target(self):
+        with self.assertRaisesRegex(RuntimeError,'already exists'):s.restore(self.p,'bad',self.p)
+    def test_bad_manifest(self):
+        (self.p/'files.json').write_text('{}')
+        with self.assertRaisesRegex(RuntimeError,'manifest changed'):s.restore(self.p,'bad',self.p/'dest')
+        self.assertFalse((self.p/'dest').exists())
+    def test_offline_copy(self):
+        # Mock only pg_controldata. Use actual inventory, copy and verification.
+        data=self.p/'source'
+        data.mkdir()
+        (data/'PG_VERSION').write_text('17')
+        with patch.dict(s.stopped.__globals__,run=lambda *args:'Database cluster state: shut down'):
+            sig=s.backup(data,self.p)
+            s.restore(self.p,sig,self.p/'good')
+            self.assertEqual(s.inventory(data),s.inventory(self.p/'good'))
+            (self.p/'cluster/PG_VERSION').write_text('17\n')
+            with self.assertRaisesRegex(RuntimeError,'Bad backup'):s.restore(self.p,sig,self.p/'bad')
+            self.assertFalse((self.p/'bad').exists())
+    def test_restore_failure_before_pruning(self):
+        old=self.archive(1)
+        live=self.p/'fixture'
+        live.mkdir()
+        (live/'PG_VERSION').write_text('17')
+        (live/'ahp-receipt.json').write_bytes((root.parent/'docs/lab-test.json').read_bytes())
+        with patch.dict(b['capture'].__globals__,STORE=self.p,restore_test=unittest.mock.Mock(side_effect=RuntimeError('restore failed'))),patch.object(s,'LIVE',live),patch.object(s,'backup',return_value='fake'),patch.object(b['shutil'],'disk_usage',return_value=unittest.mock.Mock(free=10**10)):
+            with self.assertRaisesRegex(RuntimeError,'restore failed'):b['capture']()
+        self.assertEqual(b['archives'](self.p),[old])
+    def test_live_target_rejected(self):
+        with patch.object(s,'LIVE',self.p),self.assertRaisesRegex(RuntimeError,'Invalid restore location'):
+            b['table_state'](self.p)
+    def test_receipt(self):
+        target=auto['read'](root.parent/'docs/rehearsal.json')
+        auto['validate'](target)
+        for k in ['source_rows','ledger_gaps','screening_results','quarantined','projected_parcels']:
+            with self.subTest(k=k),self.assertRaisesRegex(RuntimeError,'Receipt mismatch'):
+                auto['validate'](dict(target,**{k:target[k]+1}))
+    def test_import_rejection(self):
+        man=self.p/'MANIFEST.json'
+        man.write_text('{}')
+        with self.assertRaisesRegex(ValueError,'Wrong v0.6'):imp['prepare'](self.p,self.p)
+        f=self.p/'data/f'
+        f.parent.mkdir()
+        f.write_bytes(b'bad')
+        man.write_text(json.dumps(dict(files=[dict(path='data/f',sha256='invalid')])))
+        with patch.dict(imp['prepare'].__globals__,PIN=imp['digest'](man),read=unittest.mock.Mock(side_effect=[json.loads(man.read_bytes()),AssertionError('Advanced past bad checksum')])),self.assertRaisesRegex(ValueError,'Source checksum'):
+            imp['prepare'](self.p,self.p)
+    def test_geometry(self):
+        def box(x):
+            return ogr.CreateGeometryFromWkt(f'POLYGON (({x} 0,{x+100} 0,{x+100} 100,{x} 100,{x} 0))')
+        for x in [100,101]:
+            self.assertIsNone(gis['overlap'](box(0),box(x)))
+        self.assertEqual(gis['overlap'](box(0),box(1)),[.99,.99,True])
+        self.assertFalse(gis['overlap'](box(0),box(1.01))[2])
+        for bad in (0,-1,float('nan'),float('inf'),True):
+            with self.assertRaisesRegex(ValueError,'Bad published'):gis['area_check'](box(0),bad)
+    def test_scope(self):
+        hit=('one','IN_SCOPE','school','INTERIOR')
+        for rows,expected in [([hit],'SAME_PARCEL_LEAD'),([hit,hit],'MISSING_OR_MULTIPLE'),
+                              ([(*hit[:3],'EDGE')],'SCOPE_OR_EDGE'),([], 'MISSING_OR_MULTIPLE')]:
+            self.assertEqual(gis['agreement'](rows,['one']),expected)
+        self.assertEqual(gis['agreement']([hit],['two']),'CONFLICT')
+    def test_duplicate_park(self):
+        item=dict(properties=dict(CartegraphID='park'))
+        with self.assertRaisesRegex(ValueError,'duplicate'):gis['keyed']([item,item])
+unittest.main(verbosity=2)

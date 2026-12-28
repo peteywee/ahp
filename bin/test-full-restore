@@ -1,0 +1,45 @@
+#!/usr/bin/python3
+"""Read pinned local inputs. Rehearse and restore in a temporary directory only."""
+import os,runpy,shutil,signal,tempfile
+from pathlib import Path
+from unittest.mock import patch
+root=Path(__file__).resolve().parent
+def require(ok,why):
+    if not ok:raise RuntimeError(why)
+def expired(*_):
+    raise TimeoutError('Input or filesystem step exceeded 24 seconds')
+def bounded(fn):
+    def call(*args,**kwargs):
+        signal.alarm(24)
+        try:return fn(*args,**kwargs)
+        finally:signal.alarm(0)
+    return call
+def main():
+    os.umask(0o077)
+    signal.signal(signal.SIGALRM,expired)
+    require(os.getuid()!=0,'Run without sudo')
+    auto=runpy.run_path(str(root/'auto'))
+    check=bounded(auto['inspect_inputs'])
+    require(not check(),'Missing inputs, no repairs attempted')
+    source=auto['SOURCE']
+    # Keep large private extracts off memory-backed /tmp on Chromebook Linux.
+    scratch=source.parent
+    require(shutil.disk_usage(scratch).free>6*1024**3,'Need 6 GiB free under ~/ahp')
+    with tempfile.TemporaryDirectory(dir=scratch,prefix='.ahp-proof-') as tmp:
+        work=Path(tmp)
+        tempfile.tempdir=tmp
+        os.environ.clear()
+        os.environ.update(PATH='/usr/bin:/bin',HOME=tmp,TMPDIR=tmp,PROJ_NETWORK='OFF',LC_ALL='C.UTF-8')
+        importer=runpy.run_path(str(root/'import-once'))
+        importer['tool_check']()
+        r,s=importer['r'],importer['s']
+        require(s.LIVE.is_relative_to(work),'Unexpected HOME')
+        # The original loader and storage adapter bound each PG command to 24 s.
+        # Bound CSV preparation separately.
+        with patch.object(r,'prepare',bounded(r.prepare)):
+            tables=importer['staging'](source,work)
+        require(len(tables)==23 and tables['ahp.source_row'][0]==220093
+                and tables['ahp.screening_result'][0]==0,'Unexpected restored state')
+    require(not work.exists(),'Temporary cluster cleanup failed')
+    print('PASS disposable full import and restore | 23 tables | 220093 source rows | 0 screening results')
+if __name__=='__main__':main()

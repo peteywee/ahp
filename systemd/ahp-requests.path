@@ -1,0 +1,9 @@
+[Unit]
+Description=Rebuild private records drafts after document publication
+
+[Path]
+PathChanged=%h/.local/state/ahp-evidence/documents/review.json
+Unit=ahp-requests.service
+
+[Install]
+WantedBy=paths.target

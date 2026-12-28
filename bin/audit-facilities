@@ -1,0 +1,136 @@
+#!/usr/bin/python3
+"""AHP v0.6 snapshot reconciliation only. Updated 2026-12-24."""
+import csv, hashlib, io, json, os, subprocess, tempfile
+from collections import Counter
+from datetime import datetime, timezone
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+SOURCE = Path.home()/'ahp/current'
+EXPECTED = [220093,220093,0,427,427,109599,61,2516,0,0,0,0,0,0,0,4]
+HOME_TYPES = {'Listed Family Home','Licensed Child-Care Home','Registered Child-Care Home'}
+
+def require(ok,why):
+    if not ok:
+        raise ValueError(why)
+
+def checked(path,pin):
+    data=path.read_bytes()
+    require(hashlib.sha256(data).hexdigest()==pin,'Source changed: '+path.name)
+    return data
+
+def inputs(src):
+    from osgeo import ogr
+    points=json.loads(checked(src/'data/facilities.json',
+        '1a43e1573e6c4c288d622cc056f7d7411ef66ce7c02ba685c005ec743ad527ce'))
+    previous=checked(src/'out/screening/facility-parcel-candidates.csv',
+        '6a2e76d7c78cd6d82697b14efe538752dc97a46135304e76f165ec73b6614ab3')
+    geo=json.loads(checked(src/'data/arlington-boundary.geojson',
+        '0468bd83afde0459a0c130ac6cb993899521c1b18df663a4b98eff02743aae63'))
+    require(len(geo['features'])==1,'Unexpected city features')
+    city=ogr.CreateGeometryFromJson(json.dumps(geo['features'][0]['geometry']))
+    require(city and city.IsValid() and not city.IsEmpty(),'Invalid city geometry')
+    def scope(x,y):
+        point=ogr.Geometry(ogr.wkbPoint)
+        point.AddPoint_2D(x,y)
+        if city.Contains(point):
+            return 'inside'
+        return 'boundary' if city.Intersects(point) else 'outside'
+    return points,list(csv.DictReader(io.StringIO(previous.decode('utf-8-sig')))),scope
+
+def database():
+    base=Path.home()/'.local/share/ahp'
+    query=(ROOT/'sql/facility_audit.sql').read_text()
+    sql="""BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY;
+    SET LOCAL statement_timeout='20s';
+    SET LOCAL search_path=pg_catalog,public;
+    SELECT current_setting('data_directory');
+    """+query+";\nROLLBACK;"
+    env={k:v for k,v in os.environ.items() if not k.startswith('PG')}
+    result=subprocess.run(['/usr/lib/postgresql/17/bin/psql','-XqAtw','-v','ON_ERROR_STOP=1',
+        '-d','ahp','-p','55432','-h',str(base/'socket')],env=env,input=sql,text=True,
+        capture_output=True,check=True,timeout=24)
+    path,raw=result.stdout.splitlines()
+    require(path==str(base/'pg17'),'Unexpected cluster')
+    return json.loads(raw)
+
+def address_check(matches,leads):
+    if not leads:
+        return 'NO_ADDRESS_MATCH'
+    if len(leads)>1:
+        return 'MULTIPLE_ADDRESS_MATCHES'
+    tax,scope,valid=leads[0]
+    if not valid or scope!='IN_SCOPE' or not tax:
+        return 'CHECK_SCOPE_OR_GEOMETRY'
+    base=[m[0] for m in matches if m[1]=='1']
+    if not base:
+        return 'ADDRESS_ONLY'
+    return 'AGREES' if base==[tax] else 'CONFLICT_OR_AMBIGUOUS'
+
+def reconcile(data,source,old,scope):
+    require(data['checks']==EXPECTED,'Unexpected database state')
+    homes=data['housing']
+    require((homes['records'],homes['links'],homes['complete'],homes['missing_links'],homes['scope_issues'])
+            ==(98601,98603,0,0,0),'Housing link or scope drift')
+    points=data['points']
+    require(len(points)==len(source)==len(old)==427,'Incomplete facility set')
+    rows=[]
+    for i,(q,s,r) in enumerate(zip(points,source,old,strict=True),1):
+        require(q['ordinal']==i and q['attrs']==s and q['facility_id']==f'v06-point-{i}'
+                and q['disposition']=='REVIEW_REQUIRED'
+                and r['facility_id']==f'baseline-facility:{i:03d}'
+                and q['category']==s['type']==r['facility_type']
+                and q['name']==s['name']==r['facility_name']
+                and q['x']==s['lng']==float(r['longitude'])
+                and q['y']==s['lat']==float(r['latitude']),f'Identity drift at row {i}')
+        matches=q['matches']
+        base=[m for m in matches if m[1]=='1']
+        other=[m for m in matches if m[1]!='1']
+        status=('NO_BASE_PARCEL_AT_POINT' if not base else 'MULTIPLE_BASE_PARCELS_AT_POINT'
+                if len(base)>1 else 'SINGLE_BASE_PARCEL_INTERIOR' if base[0][2]
+                else 'POINT_ON_BASE_PARCEL_BOUNDARY')
+        for group,key in [(base,'candidate_base_parcel_ids'),(other,'other_intersecting_parcel_ids')]:
+            require(sorted(m[0] for m in group)==sorted(filter(None,r[key].split(';'))),
+                    f'Parcel mismatch at row {i}')
+        require(status==r['point_match_status'] and len(base)==int(r['candidate_base_parcel_count']),
+                f'Point relationship changed at row {i}')
+        rows.append(dict(id=q['facility_id'],category=q['category'],point_scope=scope(q['x'],q['y']),
+                         matched_parcels=matches,point_relation=status,subtype=s.get('sub',''),
+                         address_leads=q['address_leads'],
+                         address_check=address_check(matches,q['address_leads'])
+                         if q['category']=='daycare' else 'NO_SOURCE_ADDRESS',
+                         home_review=s.get('sub') in HOME_TYPES,decision='REVIEW_REQUIRED'))
+    return rows
+
+def report(rows,homes):
+    categories={}
+    for key in ('daycare','school','park'):
+        group=[r for r in rows if r['category']==key]
+        categories[key]=dict(total=len(group),relations=Counter(r['point_relation'] for r in group),
+            scope=Counter(r['point_scope'] for r in group),
+            addresses=Counter(r['address_check'] for r in group),
+            other_only=sum(bool(r['matched_parcels']) and r['point_relation']=='NO_BASE_PARCEL_AT_POINT' for r in group),
+            no_intersection=sum(not r['matched_parcels'] for r in group),
+            home_review=sum(r['home_review'] for r in group))
+    require([v['total'] for v in categories.values()]==[194,101,132],'Category drift')
+    return dict(reconciliation='PASS',screening='BLOCKED',housing=homes,categories=categories)
+
+def main():
+    os.umask(0o077)
+    data=database()
+    rows=reconcile(data,*inputs(SOURCE))
+    summary=report(rows,data['housing'])
+    folder=Path.home()/'.local/state/ahp-facility-audit'
+    folder.mkdir(mode=0o700,exist_ok=True,parents=True)
+    require(not folder.is_symlink() and folder.stat().st_uid==os.getuid()
+            and not folder.stat().st_mode&0o077,'Private directory required')
+    with tempfile.NamedTemporaryFile('w',dir=folder,delete=False) as f:
+        json.dump(dict(checked_utc=datetime.now(timezone.utc).isoformat(),summary=summary,rows=rows),f)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(f.name,folder/'latest.json')
+    print(json.dumps(summary,indent=2))
+    print('Private review queue',folder/'latest.json')
+
+if __name__=='__main__':
+    main()

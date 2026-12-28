@@ -1,0 +1,63 @@
+#!/usr/bin/python3
+"""AHP read-only repo audit 2026-12-24. Run from ~/ahp/repo using /usr/bin/python3 -IB.
+Exit 1 means regression or missed mutation. Uses synthetic records only.
+"""
+import tempfile,os,subprocess,sys
+from pathlib import Path
+REV=sys.argv[1]
+if len(REV)!=40 or any(c not in '0123456789abcdef' for c in REV): sys.exit('Full commit required')
+files='bin/track bin/request-batch bin/documents bin/boundary-review bin/evidence-batch bin/audit-facilities bin/auto docs/request-routes.json docs/retrieval.json tests/test_requests.py tests/test_tracking.py tests/test_adversarial.py'.split()
+if not __debug__: sys.exit('Run without optimization')
+os.umask(0o077)
+tmp=tempfile.TemporaryDirectory()
+root=Path(tmp.name)
+for name in files:
+    path=root/name
+    path.parent.mkdir(exist_ok=True)
+    path.write_bytes(subprocess.check_output(['git','show',REV+':'+name],timeout=5))
+os.chdir(root)
+os.environ['HOME']=str(root)
+import tempfile,shutil,subprocess,os
+from concurrent.futures import ThreadPoolExecutor
+steps=[
+('baseline','XXX','XXX'),
+('fee flag','FEE.search(text)','False'),
+('hash','sha(files[0].read_bytes())==digest','True'),
+('transmission','transmission_enabled=False','transmission_enabled=True'),
+('route','hr@manaraacademy.org','wrong@example.invalid'),
+('hold priority',"['FEE_HOLD','REPLY_REVIEW'","['REPLY_REVIEW','FEE_HOLD'"),
+('budget','fee_authorized_cents=0','fee_authorized_cents=500'),
+('screening',"manifest['screening']=='BLOCKED'","True"),
+('sent count',"manifest['requests_sent']==0","True"),
+('inquiry sent',"need('cost policy question' not in subject.lower()","need(True"),
+('X-Unsent',"not message.get('X-Unsent')","True"),
+('attachment','any(x.get_filename() for x in message.walk())','False'),
+('snapshot',"manifest['snapshot']==snapshot","True"),
+('disk sync','os.fsync(f.fileno())','pass')]
+def probe(step):
+ name,old,new=step
+ with tempfile.TemporaryDirectory() as root:
+  for folder in ('bin','tests','docs'): shutil.copytree(folder,Path(root)/folder)
+  f=Path(root)/'bin/track'
+  s=f.read_text()
+  if name!='baseline':assert s.count(old)==1,old
+  f.write_text(s.replace(old,new))
+  p=subprocess.run(['/usr/bin/python3','-IB','-m','unittest','discover','-s','tests'],cwd=root,capture_output=True,env=dict(os.environ,HOME=root),timeout=10)
+  import re
+  log=p.stderr.decode()
+  ran=re.search(r'^Ran (\d+) tests',log,re.M)
+  if not ran or int(ran[1])<21 or 'skipped=' in log or 'ERROR:' in log:
+   sys.exit(log)
+  if name=='baseline':
+   if p.returncode or not log.strip().endswith('OK'):sys.exit(log)
+   print('BASELINE PASS',REV,ran[1],'tests',flush=True)
+  elif p.returncode!=1 or not re.search(r'^FAILED \(failures=\d+\)$',log,re.M):
+   sys.exit('MISSED or invalid result: '+name+'\n'+log)
+  return int(ran[1]),name
+
+count,_=probe(steps[0])
+with ThreadPoolExecutor(4) as pool:
+ for n,name in pool.map(probe,steps[1:]):
+  if n!=count:sys.exit('Incomplete mutant suite')
+  print('DETECTED',name)
+print('PASS 13/13 selected mutations | synthetic data only')

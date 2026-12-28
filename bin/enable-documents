@@ -1,0 +1,47 @@
+#!/bin/bash
+# 2026-12-24. Independent from the evidence updater and database.
+set -euo pipefail
+umask 077
+rev=${1:?Full reviewed commit required}
+[[ "$rev" =~ ^[a-f0-9]{40}$ && $(git rev-parse "$rev^{commit}") == "$rev" ]]
+systemctl --user cat ahp-evidence.service >/dev/null
+test "$(systemctl --user show ahp-evidence.service -p Result --value)" = success
+base="$HOME/.local/share/ahp-documents"
+units="$HOME/.config/systemd/user"
+files=(bin/{documents,boundary-review,evidence-batch,audit-facilities,auto} docs/retrieval.json systemd/ahp-documents.service)
+mkdir -p "$base" "$units"
+if [[ ! -e "$base/$rev" ]]; then
+    tmp=$(mktemp -d "$base/install-XXXXXXXX")
+    git archive "$rev" "${files[@]}" | tar -x -C "$tmp"
+    mv -T "$tmp" "$base/$rev"
+fi
+for file in "${files[@]}"; do
+    [[ ! -L "$base/$rev/$file" && $(git hash-object --no-filters "$base/$rev/$file") == $(git rev-parse "$rev:$file") ]]
+done
+# Upgrade only the exact reviewed legacy service. Leave custom units alone.
+legacy=7a104432ae8fc22b71415a272b5ee8ce2cd95f67
+file="$units/ahp-documents.service"
+if [[ -f "$file" && ! -L "$file" ]] && ! cmp -s "$base/$rev/systemd/ahp-documents.service" "$file"; then
+    [[ $(git hash-object --no-filters "$file") == $(git rev-parse "$legacy:systemd/ahp-documents.service") ]]
+    [[ $(systemctl --user show ahp-documents.service -p ActiveState --value) == inactive ]]
+    install -m 600 "$base/$rev/systemd/ahp-documents.service" "$file"
+fi
+for unit in ahp-documents.service; do
+    if [[ -L "$units/$unit" || -e "$units/$unit" ]]; then
+        [[ ! -L "$units/$unit" ]] && cmp -s "$base/$rev/systemd/$unit" "$units/$unit" || exit 1
+    else
+        install -m 600 "$base/$rev/systemd/$unit" "$units/$unit"
+    fi
+done
+if [[ -L "$base/current" ]]; then
+    [[ $(readlink "$base/current") == "$base/"* ]]
+elif [[ -e "$base/current" ]]; then
+    exit 1
+fi
+ln -sfnT "$base/$rev" "$base/current"
+systemctl --user daemon-reload
+systemctl --user start ahp-documents.service || {
+    journalctl --user -u ahp-documents.service --no-pager -n 12
+    exit 1
+}
+journalctl --user -u ahp-documents.service --no-pager -n 6

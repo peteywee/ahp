@@ -1,0 +1,11 @@
+[Unit]
+Description=Audit AHP request archive offline
+After=ahp-requests.service
+
+[Service]
+Type=oneshot
+UMask=0077
+NoNewPrivileges=yes
+RestrictAddressFamilies=AF_UNIX
+ExecStart=/usr/bin/python3 -IB %h/.local/share/ahp-track/current/bin/track stage
+TimeoutStartSec=60

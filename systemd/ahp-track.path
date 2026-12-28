@@ -1,0 +1,4 @@
+[Path]
+PathChanged=%h/.local/state/ahp-evidence/documents/request-drafts.zip
+[Install]
+WantedBy=paths.target
